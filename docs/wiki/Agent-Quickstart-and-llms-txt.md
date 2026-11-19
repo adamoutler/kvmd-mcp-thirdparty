@@ -12,6 +12,25 @@ Every PiKVM running `kvmd-mcp-thirdparty` serves a dynamic system document at:
 
 The document adheres to the standard `llms.txt` specification, providing agents with complete operational instructions, endpoint URLs, available tools, scope lists, and error protocols.
 
+### Pulling the Server TLS Certificate with Local Tools
+
+PiKVM appliances use locally generated TLS certificates. Agents and developer workstations can pull the server certificate chain directly from the TLS handshake using `openssl` (or Python's `ssl` standard library) and configure local HTTP/MCP runtimes to trust it:
+
+```bash
+# Pull the server certificate chain via openssl s_client:
+openssl s_client -connect <pikvm-host>:443 -showcerts </dev/null 2>/dev/null \
+  | awk '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/' > /tmp/pikvm-server.crt
+
+# Fallback using Python stdlib ssl module:
+python3 -c "import ssl; open('/tmp/pikvm-server.crt','w').write(ssl.get_server_certificate(('<pikvm-host>', 443)))"
+
+# Export CA trust environment variables for curl, Python, and Node.js MCP clients:
+export CURL_CA_BUNDLE=/tmp/pikvm-server.crt
+export SSL_CERT_FILE=/tmp/pikvm-server.crt
+export REQUESTS_CA_BUNDLE=/tmp/pikvm-server.crt
+export NODE_EXTRA_CA_CERTS=/tmp/pikvm-server.crt
+```
+
 ### Agent Onboarding Workflow
 
 ```mermaid

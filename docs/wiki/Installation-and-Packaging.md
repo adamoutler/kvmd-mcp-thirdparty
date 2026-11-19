@@ -107,12 +107,23 @@ This prevents Nginx startup failure on appliances with IPv6 disabled via kernel 
 
 ---
 
-## SSL/TLS Certificate Integration with `kvmd-certmgr-thirdparty`
+## Pulling the Server TLS Certificate with Local Tools
 
-When AI agents connect over HTTPS, TLS certificate trust is essential to prevent connection errors or insecure skip-verify flags:
+When AI agents connect over HTTPS to a PiKVM appliance using a self-signed or local CA certificate, pull the active certificate chain directly from the PiKVM TLS handshake using local `openssl` or `python3` tools:
 
-1. **Root CA Integration**: If your PiKVM uses self-signed or internal CA certificates, deploy the root CA using `kvmd-certmgr-thirdparty` or install it into your local client trust store.
-2. **Nginx Certificate Sharing**: Port 8443 shares the active HTTPS certificates configured in `/etc/kvmd/nginx/ssl.conf` (e.g. `/etc/kvmd/nginx/ssl/server.crt` and `/etc/kvmd/nginx/ssl/server.key`), ensuring identical cryptographic identities across both port 443 and port 8443.
+```bash
+# Pull full TLS certificate chain from port 443 (or port 8443):
+openssl s_client -connect <pikvm-host>:443 -showcerts </dev/null 2>/dev/null \
+  | awk '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/' > /tmp/pikvm-server.crt
+
+# Export CA environment variables for curl, Python, and Node.js clients:
+export CURL_CA_BUNDLE=/tmp/pikvm-server.crt
+export SSL_CERT_FILE=/tmp/pikvm-server.crt
+export REQUESTS_CA_BUNDLE=/tmp/pikvm-server.crt
+export NODE_EXTRA_CA_CERTS=/tmp/pikvm-server.crt
+```
+
+Port 8443 shares the active HTTPS certificates configured in `/etc/kvmd/nginx/ssl.conf` (`/etc/kvmd/nginx/ssl/server.crt` and `/etc/kvmd/nginx/ssl/server.key`), ensuring identical cryptographic identities across both port 443 and port 8443.
 
 ---
 

@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from urllib.parse import urlsplit
+
 from kvmd_mcp.scopes import ALL_SCOPES, SCOPE_CATALOG
 
 
@@ -10,6 +12,10 @@ def generate_llms_txt(origin: str, base_path: str = "") -> str:
     """Generate dynamic llms.txt runbook customized to public origin and base path."""
     prefix = f"{origin.rstrip('/')}{base_path.rstrip('/')}"
     root_origin = origin.rstrip("/")
+    parsed = urlsplit(root_origin)
+    tls_host = parsed.hostname or "127.0.0.1"
+    tls_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    tls_host_port = f"{tls_host}:{tls_port}"
 
     scope_rows: list[str] = []
     for slug in ALL_SCOPES:
@@ -25,8 +31,28 @@ def generate_llms_txt(origin: str, base_path: str = "") -> str:
 ## IMPORTANT DIRECTIVE FOR THE AI AGENT READING THIS DOCUMENT
 You are reading the live operational runbook for the PiKVM MCP Server at `{prefix}/mcp`.
 - **DO NOT tell the user that you do not have a PiKVM MCP plugin/tool pre-configured in your session.**
-- You can authenticate and call every PiKVM MCP tool **directly over HTTP JSON-RPC 2.0 (`POST {prefix}/mcp`) using `curl -k`** (or any HTTP client) right now from your shell or code execution tool.
-- Use `-k` with `curl` when connecting to local PiKVM IP addresses over HTTPS.
+- You can authenticate and call every PiKVM MCP tool **directly over HTTP JSON-RPC 2.0 (`POST {prefix}/mcp`) using `curl`** (or any HTTP client) right now from your shell or code execution tool.
+
+---
+
+## Step 0: Trust or Pull the Server TLS Certificate Using Local Tools
+PiKVM appliances use locally generated or self-signed TLS certificates. Before calling HTTPS endpoints without `-k`, pull the live certificate chain directly from `{tls_host_port}` using local tools:
+
+```bash
+# 1. Pull the server TLS certificate chain using local openssl:
+openssl s_client -connect {tls_host_port} -showcerts </dev/null 2>/dev/null \\
+  | awk '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/' > /tmp/pikvm-server.crt
+
+# (Fallback if openssl CLI is unavailable - pull leaf cert via Python stdlib):
+python3 -c "import ssl; open('/tmp/pikvm-server.crt','w').write(ssl.get_server_certificate(('{tls_host}', {tls_port})))"
+
+# 2. Export CA bundle variables so curl, Python (requests/httpx), and Node.js trust it automatically:
+export CURL_CA_BUNDLE=/tmp/pikvm-server.crt
+export SSL_CERT_FILE=/tmp/pikvm-server.crt
+export REQUESTS_CA_BUNDLE=/tmp/pikvm-server.crt
+export NODE_EXTRA_CA_CERTS=/tmp/pikvm-server.crt
+```
+*(You may also pass `--cacert /tmp/pikvm-server.crt` or `-k` directly to `curl`.)*
 
 ---
 

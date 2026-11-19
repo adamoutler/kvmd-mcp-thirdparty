@@ -1,0 +1,23 @@
+{
+  "ticket": "PIKVMMCP-6",
+  "status": "PASS",
+  "tests_passed": 3,
+  "tests_failed": 0,
+  "load_time_ms": 1420.0,
+  "console_errors": [],
+  "failed_requests": [],
+  "interaction_status": "TESTED",
+  "devices": ["1920x1080", "768x1024", "375x667"],
+  "screenshots_captured": [
+    "responsive-desktop.png",
+    "responsive-tablet.png",
+    "responsive-mobile.png",
+    "scopes-all-checked-before.png",
+    "scopes-atx-touch-only-after.png",
+    "oauth-code-generated-after.png",
+    "bearer-warning-collapsed-before.png",
+    "bearer-modal-revealed-after.png",
+    "client-connected-and-failure-log-before.png",
+    "client-revoked-after.png"
+  ]
+}

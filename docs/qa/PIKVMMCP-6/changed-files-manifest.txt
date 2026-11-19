@@ -1,0 +1,14 @@
+8fb084cd2785e357a860bca370b3b89ccf0fc89a2ca242875e590fbc7f7b7927  kvmd_mcp/admin_routes.py
+763aa4bf7d89f52d37a2af05947369965a5ae32632dfef33496849a766c1bc7c  web/extras/mcp/admin/index.html
+f240090e649ef0e94d2e1e1654335e6c0de158ad3c743abcf3336cdcc07b8a97  web/extras/mcp/admin/mcp.css
+fb17edd8b200a7eea2884c4a78808768c7711380dbe408bd70497db322835ca9  web/extras/mcp/admin/mcp.js
+cdf9f12d6f1e83d03ec664f6c9036ed67af39f6ee852ca2be663b9604d581f22  web/extras/mcp/admin/mcp.svg
+81cba45143a6bd681fd3a1f7790746f9b120ac1b29fa938ec25edff264c1cfe2  tests/test_admin_routes_and_ui.py
+---
+   685 kvmd_mcp/admin_routes.py
+   368 web/extras/mcp/admin/index.html
+   688 web/extras/mcp/admin/mcp.css
+   785 web/extras/mcp/admin/mcp.js
+    10 web/extras/mcp/admin/mcp.svg
+   459 tests/test_admin_routes_and_ui.py
+  2995 total

@@ -1,0 +1,3031 @@
+diff --git a/kvmd_mcp/admin_routes.py b/kvmd_mcp/admin_routes.py
+new file mode 100644
+index 0000000..d191c29
+--- /dev/null
++++ b/kvmd_mcp/admin_routes.py
+@@ -0,0 +1,685 @@
++"""Hardened Admin Socket API (SO_PEERCRED + CSRF), Real-Time WebSocket, & Admin Console."""
++
++from __future__ import annotations
++
++import asyncio
++import hashlib
++import logging
++import socket
++import struct
++import time
++from pathlib import Path
++from typing import Any
++
++from aiohttp import WSMsgType, web
++from aiohttp.typedefs import Handler, Middleware
++
++from kvmd_mcp.audit import AuditBus
++from kvmd_mcp.auth_store import AuthStore
++from kvmd_mcp.config import ServerConfig
++from kvmd_mcp.errors import ValidationError
++from kvmd_mcp.kvmd_client import KvmdClient
++from kvmd_mcp.scopes import ALL_SCOPES, SCOPE_CATALOG, expand_scopes, validate_scopes
++
++logger = logging.getLogger("kvmd_mcp.admin")
++
++
++def _get_default_web_root() -> Path:
++    """Return default web root directory for admin console UI."""
++    return Path(__file__).resolve().parent.parent / "web" / "extras" / "mcp" / "admin"
++
++
++class AdminService:
++    """Service encapsulating admin API logic, caching, and WebSocket telemetry."""
++
++    def __init__(
++        self,
++        auth: AuthStore,
++        kvmd: KvmdClient,
++        audit: AuditBus,
++        config: ServerConfig,
++        web_root: Path | None = None,
++    ) -> None:
++        self.auth = auth
++        self.kvmd = kvmd
++        self.audit = audit
++        self.config = config
++        self.web_root = web_root or _get_default_web_root()
++        self._ocr_cache_val: bool = False
++        self._ocr_cache_expires: float = 0.0
++        self._ocr_lock = asyncio.Lock()
++
++    async def get_ocr_availability(self) -> bool:
++        """Query streamer OCR availability cached for 30s, gracefully returning False on error."""
++        now = time.time()
++        if now < self._ocr_cache_expires:
++            return self._ocr_cache_val
++
++        async with self._ocr_lock:
++            # Double-check inside lock
++            if time.time() < self._ocr_cache_expires:
++                return self._ocr_cache_val
++
++            try:
++                ocr_resp = await self.kvmd.get_streamer_ocr()
++                is_available = bool(
++                    isinstance(ocr_resp, dict) and ocr_resp.get("ok", True)
++                )
++            except Exception as exc:
++                logger.debug("Streamer OCR query failed or offline: %s", exc)
++                is_available = False
++
++            self._ocr_cache_val = is_available
++            self._ocr_cache_expires = time.time() + 30.0
++            return is_available
++
++    async def build_status_snapshot(self) -> dict[str, Any]:
++        """Build status snapshot containing scopes, OCR, codes, requests, tokens, and audit."""
++        now = time.time()
++        scopes_catalog = [
++            {
++                "slug": s.slug,
++                "title": s.title,
++                "description": s.description,
++                "default_checked": s.default_checked,
++                "implies": list(s.implies),
++            }
++            for s in SCOPE_CATALOG.values()
++        ]
++
++        active_codes = [
++            {
++                "scopes": list(c.scopes),
++                "ttl_sec": c.ttl_sec,
++                "label": c.label,
++                "created_at": c.created_at,
++                "expires_at": c.expires_at,
++            }
++            for c in getattr(self.auth, "_approval_codes", {}).values()
++            if now < c.expires_at
++        ]
++
++        pending_requests = [
++            {
++                "pending_id": r.pending_id,
++                "client_name": r.client_name,
++                "requested_scopes": list(r.requested_scopes),
++                "note": r.note,
++                "remote_ip": r.remote_ip,
++                "created_at": r.created_at,
++                "expires_at": r.expires_at,
++                "status": r.status,
++                "approved_scopes": list(r.approved_scopes),
++            }
++            for r in getattr(self.auth, "_pending_requests", {}).values()
++            if r.status == "pending" and now < r.expires_at
++        ]
++
++        tokens = self.auth.get_token_summaries()
++        audit_events = self.audit.recent(limit=100)
++        ocr_available = await self.get_ocr_availability()
++
++        return {
++            "scopes_catalog": scopes_catalog,
++            "ocr_available": ocr_available,
++            "active_codes": active_codes,
++            "pending_requests": pending_requests,
++            "tokens": tokens,
++            "audit_events": audit_events,
++        }
++
++
++def _create_security_middleware(
++    config: ServerConfig,
++) -> Middleware:
++    """Create aiohttp middleware enforcing SO_PEERCRED, CSRF, and security response headers."""
++
++    @web.middleware
++    async def security_middleware(
++        request: web.Request,
++        handler: Handler,
++    ) -> web.StreamResponse:
++        # 1. SO_PEERCRED inspection on AF_UNIX sockets
++        transport = request.transport
++        if transport is not None:
++            sock = transport.get_extra_info("socket")
++            if (
++                sock is not None
++                and getattr(sock, "family", None) == socket.AF_UNIX
++                and hasattr(socket, "SO_PEERCRED")
++            ):
++                try:
++                    creds = sock.getsockopt(
++                        socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")
++                    )
++                    _pid, uid, _gid = struct.unpack("3i", creds)
++                    if uid not in config.allowed_admin_uids:
++                        logger.warning(
++                            "Rejected Unix socket connection from unauthorized UID=%d",
++                            uid,
++                        )
++                        return web.json_response(
++                            {
++                                "ok": False,
++                                "error": f"Forbidden: unauthorized local socket peer UID {uid}.",
++                            },
++                            status=403,
++                        )
++                except OSError:
++                    pass
++
++        # 2. CSRF & Content-Type check on state-changing requests
++        if request.method in ("POST", "DELETE", "PUT", "PATCH"):
++            # Require X-KVMD-MCP: 1 header
++            if request.headers.get("X-KVMD-MCP") != "1":
++                return web.json_response(
++                    {
++                        "ok": False,
++                        "error": "Forbidden: missing X-KVMD-MCP CSRF protection header.",
++                    },
++                    status=403,
++                )
++
++            # Require Content-Type: application/json
++            ctype = request.headers.get("Content-Type", "").lower()
++            if not ctype.startswith("application/json"):
++                return web.json_response(
++                    {
++                        "ok": False,
++                        "error": "Unsupported Media Type: Content-Type must be application/json.",
++                    },
++                    status=415,
++                )
++
++            # Check Sec-Fetch-Site
++            sec_fetch_site = request.headers.get("Sec-Fetch-Site", "").lower()
++            if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
++                return web.json_response(
++                    {"ok": False, "error": "Forbidden: cross-site request blocked."},
++                    status=403,
++                )
++
++        # 3. Process request and attach security response headers
++        resp = await handler(request)
++        resp.headers.setdefault("X-Frame-Options", "DENY")
++        csp_policy = (
++            "default-src 'self'; style-src 'self'; script-src 'self'; "
++            "img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'"
++        )
++        resp.headers.setdefault("Content-Security-Policy", csp_policy)
++        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
++        return resp
++
++    return security_middleware
++
++
++def register_admin_routes(
++    app: web.Application,
++    auth: AuthStore,
++    kvmd: KvmdClient,
++    audit: AuditBus,
++    config: ServerConfig,
++    web_root: Path | None = None,
++) -> None:
++    """Register all hardened admin REST, WebSocket telemetry, and UI routes."""
++    service = AdminService(auth, kvmd, audit, config, web_root)
++
++    # -------------------------------------------------------------------------
++    # REST Endpoints
++    # -------------------------------------------------------------------------
++
++    async def handle_status(_request: web.Request) -> web.Response:
++        snapshot = await service.build_status_snapshot()
++        return web.json_response({"ok": True, "result": snapshot, **snapshot})
++
++    async def handle_generate_code(request: web.Request) -> web.Response:
++        try:
++            body = await request.json()
++        except Exception:
++            return web.json_response(
++                {"ok": False, "error": "Invalid JSON body"}, status=400
++            )
++
++        raw_scopes = body.get("scopes", ALL_SCOPES)
++        try:
++            valid_scopes = validate_scopes(expand_scopes(raw_scopes))
++        except ValidationError as exc:
++            return web.json_response(
++                {"ok": False, "error": f"Invalid scopes: {exc}"}, status=400
++            )
++
++        ttl_sec = int(body.get("ttl_sec", config.approval_code_ttl_sec))
++        if ttl_sec < 1:
++            return web.json_response(
++                {"ok": False, "error": "ttl_sec must be positive"}, status=400
++            )
++
++        label = str(body.get("label", "")).strip()[:64]
++        code = service.auth.mint_approval_code(
++            scopes=valid_scopes, ttl_sec=ttl_sec, label=label
++        )
++
++        service.audit.publish(
++            severity="info",
++            category="CODE_GENERATED",
++            message=f"Approval code generated with {len(valid_scopes)} scopes",
++            client_label=label,
++            detail={"scopes": list(valid_scopes), "ttl_sec": ttl_sec},
++        )
++
++        return web.json_response(
++            {
++                "ok": True,
++                "result": {
++                    "code": code,
++                    "expires_in": ttl_sec,
++                    "scopes": list(valid_scopes),
++                },
++            }
++        )
++
++    async def handle_generate_bearer(request: web.Request) -> web.Response:
++        try:
++            body = await request.json()
++        except Exception:
++            return web.json_response(
++                {"ok": False, "error": "Invalid JSON body"}, status=400
++            )
++
++        raw_label = body.get("label")
++        if not raw_label or not isinstance(raw_label, str):
++            return web.json_response(
++                {"ok": False, "error": "Label is required (1-64 characters)"},
++                status=400,
++            )
++
++        label = raw_label.strip()
++        if not (1 <= len(label) <= 64):
++            return web.json_response(
++                {"ok": False, "error": "Label must be between 1 and 64 characters"},
++                status=400,
++            )
++
++        raw_scopes = body.get("scopes", ALL_SCOPES)
++        try:
++            valid_scopes = validate_scopes(expand_scopes(raw_scopes))
++        except ValidationError as exc:
++            return web.json_response(
++                {"ok": False, "error": f"Invalid scopes: {exc}"}, status=400
++            )
++
++        ttl_sec = int(body.get("ttl_sec", config.default_token_ttl_sec))
++        if ttl_sec < 0:
++            return web.json_response(
++                {"ok": False, "error": "ttl_sec cannot be negative"}, status=400
++            )
++
++        raw_token = await service.auth.mint_bearer_token(
++            label=label,
++            scopes=valid_scopes,
++            ttl_sec=ttl_sec,
++        )
++        token_hash = hashlib.sha256(raw_token.encode("ascii")).hexdigest()
++        token_id = token_hash[:12]
++
++        service.audit.publish(
++            severity="info",
++            category="BEARER_CREATED",
++            message=f"Static bearer token created for '{label}'",
++            client_label=label,
++            detail={"scopes": list(valid_scopes), "ttl_sec": ttl_sec},
++        )
++
++        return web.json_response(
++            {
++                "ok": True,
++                "result": {
++                    "token": raw_token,
++                    "token_id": token_id,
++                    "label": label,
++                    "scopes": list(valid_scopes),
++                    "expires_in": ttl_sec,
++                },
++            }
++        )
++
++    async def handle_approve_request(request: web.Request) -> web.Response:
++        pending_id = request.match_info.get("pending_id", "")
++        body: dict[str, Any] = {}
++        if request.can_read_body:
++            try:
++                body = await request.json()
++            except Exception:
++                pass
++
++        req_record = getattr(service.auth, "_pending_requests", {}).get(pending_id)
++        if (
++            req_record is None
++            or req_record.status != "pending"
++            or time.time() >= req_record.expires_at
++        ):
++            return web.json_response(
++                {"ok": False, "error": "Pending request not found or expired"},
++                status=404,
++            )
++
++        raw_scopes = body.get("scopes")
++        if raw_scopes is not None:
++            try:
++                valid_scopes = validate_scopes(expand_scopes(raw_scopes))
++            except ValidationError as exc:
++                return web.json_response(
++                    {"ok": False, "error": f"Invalid scopes: {exc}"}, status=400
++                )
++        else:
++            valid_scopes = req_record.requested_scopes
++
++        ttl_sec = int(body.get("ttl_sec", 86400))
++        approved = await service.auth.approve_pending_request(
++            pending_id=pending_id,
++            scopes=valid_scopes,
++            ttl_sec=ttl_sec,
++        )
++        if not approved:
++            return web.json_response(
++                {"ok": False, "error": "Failed to approve pending request"},
++                status=400,
++            )
++
++        service.audit.publish(
++            severity="info",
++            category="REQUEST_APPROVED",
++            message=f"Pending request approved for '{req_record.client_name}'",
++            client_label=req_record.client_name,
++            detail={"pending_id": pending_id, "scopes": list(valid_scopes)},
++        )
++
++        return web.json_response(
++            {"ok": True, "result": {"pending_id": pending_id, "approved": True}}
++        )
++
++    async def handle_reject_request(request: web.Request) -> web.Response:
++        pending_id = request.match_info.get("pending_id", "")
++        req_record = getattr(service.auth, "_pending_requests", {}).get(pending_id)
++        if (
++            req_record is None
++            or req_record.status != "pending"
++            or time.time() >= req_record.expires_at
++        ):
++            return web.json_response(
++                {"ok": False, "error": "Pending request not found or expired"},
++                status=404,
++            )
++
++        req_record.status = "rejected"
++        service.audit.publish(
++            severity="warning",
++            category="REQUEST_REJECTED",
++            message=f"Pending request rejected for '{req_record.client_name}'",
++            client_label=req_record.client_name,
++            detail={"pending_id": pending_id},
++        )
++
++        return web.json_response(
++            {"ok": True, "result": {"pending_id": pending_id, "rejected": True}}
++        )
++
++    async def handle_revoke_token(request: web.Request) -> web.Response:
++        token_id = request.match_info.get("token_id", "")
++        force_hid_reset = False
++        if request.can_read_body:
++            try:
++                body = await request.json()
++                force_hid_reset = bool(body.get("force_hid_reset", False))
++            except Exception:
++                pass
++
++        # Identify if target token had recent HID or HID scopes
++        target_rec = None
++        for rec in getattr(service.auth, "_tokens", {}).values():
++            if rec.token_id == token_id:
++                target_rec = rec
++                break
++
++        had_recent_hid = False
++        if target_rec is not None:
++            if target_rec.last_hid_call_ts > 0 and (
++                time.time() - target_rec.last_hid_call_ts < 300
++            ):
++                had_recent_hid = True
++            elif any(s in target_rec.scopes for s in ("mouse", "keyboard", "touch")):
++                had_recent_hid = True
++
++        revoked = await service.auth.revoke_token(token_id)
++
++        hid_reset = False
++        if had_recent_hid or force_hid_reset:
++            hid_reset = await service.kvmd.reset_hid_failsafe()
++
++        return web.json_response(
++            {"ok": True, "result": {"revoked": revoked, "hid_reset": hid_reset}}
++        )
++
++    async def handle_revoke_all(request: web.Request) -> web.Response:
++        try:
++            body = await request.json()
++        except Exception:
++            return web.json_response(
++                {"ok": False, "error": "Invalid JSON body"}, status=400
++            )
++
++        if body.get("confirmed") is not True:
++            return web.json_response(
++                {
++                    "ok": False,
++                    "error": "Confirmation required: body must contain 'confirmed': true",
++                },
++                status=400,
++            )
++
++        revoked_count = await service.auth.revoke_all()
++        hid_reset = await service.kvmd.reset_hid_failsafe()
++
++        return web.json_response(
++            {
++                "ok": True,
++                "result": {"revoked_count": revoked_count, "hid_reset": hid_reset},
++            }
++        )
++
++    async def handle_clear_audit(_request: web.Request) -> web.Response:
++        service.audit.clear()
++        return web.json_response({"ok": True, "result": {"cleared": True}})
++
++    # -------------------------------------------------------------------------
++    # Real-Time WebSocket Telemetry
++    # -------------------------------------------------------------------------
++
++    async def handle_ws(request: web.Request) -> web.StreamResponse:
++        # Origin vs Host validation when Origin header is present
++        origin = request.headers.get("Origin")
++        if origin:
++            origin_host = origin.split("://")[-1].rstrip("/")
++            req_host = request.headers.get("Host", "").strip()
++            if req_host and origin_host != req_host:
++                logger.warning(
++                    "WebSocket rejected: Origin '%s' does not match Host '%s'",
++                    origin,
++                    req_host,
++                )
++                return web.Response(text="Forbidden: Origin mismatch", status=403)
++
++        ws = web.WebSocketResponse(heartbeat=15.0)
++        await ws.prepare(request)
++
++        # Send initial snapshot
++        snapshot = await service.build_status_snapshot()
++        await ws.send_json({"type": "snapshot", "data": snapshot})
++
++        # Subscriber queue for live audit events
++        queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=256)
++        service.audit._subscribers.add(queue)
++
++        async def push_live_events() -> None:
++            try:
++                while not ws.closed:
++                    event = await queue.get()
++                    if ws.closed:
++                        break
++                    await ws.send_json(
++                        {
++                            "type": "audit",
++                            "data": event.to_dict()
++                            if hasattr(event, "to_dict")
++                            else event,
++                        }
++                    )
++            except asyncio.CancelledError:
++                pass
++            except Exception as exc:
++                logger.debug("WS push error: %s", exc)
++
++        push_task = asyncio.create_task(push_live_events())
++
++        try:
++            async for msg in ws:
++                if msg.type == WSMsgType.TEXT:
++                    if msg.data == "ping":
++                        await ws.send_str("pong")
++                    elif msg.data == "refresh":
++                        snap = await service.build_status_snapshot()
++                        await ws.send_json({"type": "snapshot", "data": snap})
++                elif msg.type in (WSMsgType.CLOSE, WSMsgType.ERROR):
++                    break
++        finally:
++            push_task.cancel()
++            service.audit._subscribers.discard(queue)
++            if not ws.closed:
++                await ws.close()
++
++        return ws
++
++    # -------------------------------------------------------------------------
++    # Static UI File Serving
++    # -------------------------------------------------------------------------
++
++    async def handle_index(_request: web.Request) -> web.StreamResponse:
++        index_file = service.web_root / "index.html"
++        if not index_file.is_file():
++            return web.Response(text="Admin UI index.html not found", status=404)
++        return web.FileResponse(
++            index_file,
++            headers={
++                "Cache-Control": "no-cache",
++                "X-Frame-Options": "DENY",
++                "Content-Security-Policy": (
++                    "default-src 'self'; style-src 'self'; script-src 'self'; "
++                    "img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'"
++                ),
++                "X-Content-Type-Options": "nosniff",
++            },
++        )
++
++    async def handle_css(_request: web.Request) -> web.StreamResponse:
++        css_file = service.web_root / "mcp.css"
++        if not css_file.is_file():
++            return web.Response(text="/* mcp.css not found */", status=404)
++        return web.FileResponse(
++            css_file,
++            headers={
++                "Content-Type": "text/css; charset=utf-8",
++                "Cache-Control": "no-cache",
++                "X-Content-Type-Options": "nosniff",
++            },
++        )
++
++    async def handle_js(_request: web.Request) -> web.StreamResponse:
++        js_file = service.web_root / "mcp.js"
++        if not js_file.is_file():
++            return web.Response(text="// mcp.js not found", status=404)
++        return web.FileResponse(
++            js_file,
++            headers={
++                "Content-Type": "application/javascript; charset=utf-8",
++                "Cache-Control": "no-cache",
++                "X-Content-Type-Options": "nosniff",
++            },
++        )
++
++    async def handle_svg(_request: web.Request) -> web.StreamResponse:
++        svg_file = service.web_root / "mcp.svg"
++        if not svg_file.is_file():
++            return web.Response(text="<svg></svg>", status=404)
++        return web.FileResponse(
++            svg_file,
++            headers={
++                "Content-Type": "image/svg+xml; charset=utf-8",
++                "Cache-Control": "no-cache",
++                "X-Content-Type-Options": "nosniff",
++            },
++        )
++
++    # Register routes on both root and /api/ paths, as well as /admin and /extras/mcp/admin
++    endpoints = [
++        # REST Status
++        ("GET", "/status", handle_status),
++        ("GET", "/api/status", handle_status),
++        # Codes & Tokens
++        ("POST", "/codes/generate", handle_generate_code),
++        ("POST", "/api/codes/generate", handle_generate_code),
++        ("POST", "/tokens/bearer", handle_generate_bearer),
++        ("POST", "/api/tokens/bearer", handle_generate_bearer),
++        # Requests Approve & Reject
++        ("POST", "/requests/{pending_id}/approve", handle_approve_request),
++        ("POST", "/api/requests/{pending_id}/approve", handle_approve_request),
++        ("POST", "/requests/{pending_id}/reject", handle_reject_request),
++        ("POST", "/api/requests/{pending_id}/reject", handle_reject_request),
++        # Tokens Revoke & Revoke All
++        ("POST", "/tokens/{token_id}/revoke", handle_revoke_token),
++        ("POST", "/api/tokens/{token_id}/revoke", handle_revoke_token),
++        ("POST", "/tokens/revoke_all", handle_revoke_all),
++        ("POST", "/api/tokens/revoke_all", handle_revoke_all),
++        # Audit Clear
++        ("POST", "/audit/clear", handle_clear_audit),
++        ("POST", "/api/audit/clear", handle_clear_audit),
++        # Real-Time WebSocket
++        ("GET", "/ws", handle_ws),
++        ("GET", "/api/ws", handle_ws),
++        # Static UI - Root
++        ("GET", "/", handle_index),
++        ("GET", "/index.html", handle_index),
++        ("GET", "/mcp.css", handle_css),
++        ("GET", "/mcp.js", handle_js),
++        ("GET", "/mcp.svg", handle_svg),
++        # Static UI - /admin/
++        ("GET", "/admin", handle_index),
++        ("GET", "/admin/", handle_index),
++        ("GET", "/admin/index.html", handle_index),
++        ("GET", "/admin/mcp.css", handle_css),
++        ("GET", "/admin/mcp.js", handle_js),
++        ("GET", "/admin/mcp.svg", handle_svg),
++        # Static UI - /extras/mcp/admin/
++        ("GET", "/extras/mcp/admin", handle_index),
++        ("GET", "/extras/mcp/admin/", handle_index),
++        ("GET", "/extras/mcp/admin/index.html", handle_index),
++        ("GET", "/extras/mcp/admin/mcp.css", handle_css),
++        ("GET", "/extras/mcp/admin/mcp.js", handle_js),
++        ("GET", "/extras/mcp/admin/mcp.svg", handle_svg),
++    ]
++
++    for method, path, handler_fn in endpoints:
++        app.router.add_route(method, path, handler_fn)
++
++
++def create_admin_app(
++    auth: AuthStore,
++    kvmd: KvmdClient,
++    audit: AuditBus,
++    config: ServerConfig,
++    web_root: Path | None = None,
++) -> web.Application:
++    """Create a fully configured aiohttp admin Application with security middleware."""
++    middleware = _create_security_middleware(config)
++    app = web.Application(middlewares=[middleware])
++    register_admin_routes(app, auth, kvmd, audit, config, web_root)
++    return app
+diff --git a/tests/test_admin_routes_and_ui.py b/tests/test_admin_routes_and_ui.py
+new file mode 100644
+index 0000000..db0c814
+--- /dev/null
++++ b/tests/test_admin_routes_and_ui.py
+@@ -0,0 +1,459 @@
++"""Unit and Playwright UI tests for Hardened Admin Socket API and Admin Console."""
++
++from __future__ import annotations
++
++import asyncio
++import socket
++import struct
++import time
++from pathlib import Path
++from typing import Any, AsyncGenerator
++
++import pytest
++from aiohttp import ClientSession, WSMsgType, web
++from aiohttp.test_utils import make_mocked_request
++from playwright.async_api import async_playwright
++
++from kvmd_mcp.admin_routes import _create_security_middleware, create_admin_app
++from kvmd_mcp.audit import AuditBus
++from kvmd_mcp.auth_store import AuthStore, FileStorageBackend
++from kvmd_mcp.config import ServerConfig
++from kvmd_mcp.kvmd_client import KvmdClient
++
++
++class MockKvmdClient(KvmdClient):
++    """Mock KvmdClient simulating streamer OCR and tracking HID reset calls."""
++
++    def __init__(self, config: ServerConfig, audit: AuditBus) -> None:
++        super().__init__(config=config, audit=audit)
++        self.hid_reset_calls: int = 0
++        self.ocr_available: bool = True
++
++    async def get_streamer_ocr(self) -> dict[str, Any]:
++        if not self.ocr_available:
++            raise Exception("Streamer offline")
++        return {"ok": True, "result": {"available": True}}
++
++    async def reset_hid_failsafe(self) -> bool:
++        self.hid_reset_calls += 1
++        self.audit.publish(
++            severity="info",
++            category="HID_FAILSAFE_RESET",
++            message="HID failsafe reset executed successfully",
++            detail={"success": True},
++        )
++        return True
++
++
++@pytest.fixture
++async def admin_test_server(tmp_path: Path) -> AsyncGenerator[dict[str, Any], None]:
++    """Fixture spinning up an ephemeral admin aiohttp server with share fixture stubs."""
++    storage = FileStorageBackend(tmp_path / "tokens.json")
++    audit = AuditBus(maxlen=200)
++    auth = AuthStore(storage=storage, audit=audit)
++    await auth.initialize()
++    config = ServerConfig()
++    kvmd = MockKvmdClient(config=config, audit=audit)
++
++    repo_root = Path(__file__).resolve().parent.parent
++    web_root = repo_root / "web" / "extras" / "mcp" / "admin"
++    share_stub_dir = repo_root / "tests" / "fixtures" / "pikvm_share_stub"
++
++    app = create_admin_app(
++        auth=auth, kvmd=kvmd, audit=audit, config=config, web_root=web_root
++    )
++
++    # Stub for /share/js/bb.js needed by tools.js
++    async def handle_bb_js(_request: web.Request) -> web.Response:
++        bb_content = (
++            "export function getUrlParam(name) { "
++            "return (new URLSearchParams(window.location.search)).get(name); }\n"
++            "export var browser = {};\n"
++        )
++        return web.Response(
++            text=bb_content, content_type="application/javascript; charset=utf-8"
++        )
++
++    async def handle_svg_stub(_request: web.Request) -> web.Response:
++        svg_content = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"></svg>'
++        return web.Response(text=svg_content, content_type="image/svg+xml")
++
++    app.router.add_get("/share/js/bb.js", handle_bb_js)
++    app.router.add_get("/share/svg/select-arrow-normal.svg", handle_svg_stub)
++    app.router.add_static("/share/", path=str(share_stub_dir), name="share_static")
++
++    runner = web.AppRunner(app)
++    await runner.setup()
++    site = web.TCPSite(runner, host="127.0.0.1", port=0)
++    await site.start()
++
++    assert site._server is not None
++    sockets = site._server.sockets
++    assert sockets is not None and len(sockets) > 0
++    port = sockets[0].getsockname()[1]
++    base_url = f"http://127.0.0.1:{port}"
++
++    yield {
++        "base_url": base_url,
++        "auth": auth,
++        "audit": audit,
++        "kvmd": kvmd,
++        "app": app,
++        "config": config,
++    }
++
++    await runner.cleanup()
++
++
++# =============================================================================
++# 1. Positive Tests (Code, Bearer, WS Push, Revoke + HID Reset)
++# =============================================================================
++
++
++@pytest.mark.asyncio
++async def test_positive_code_and_bearer_and_revoke_hid(
++    admin_test_server: dict[str, Any],
++) -> None:
++    """Verify code generation with ATX scope, bearer creation, and revoke with HID reset."""
++    base_url = admin_test_server["base_url"]
++    auth: AuthStore = admin_test_server["auth"]
++    kvmd: MockKvmdClient = admin_test_server["kvmd"]
++    audit: AuditBus = admin_test_server["audit"]
++
++    async with ClientSession() as session:
++        # A. Status snapshot
++        async with session.get(f"{base_url}/status") as resp:
++            assert resp.status == 200
++            data = await resp.json()
++            assert data["ok"] is True
++            assert len(data["result"]["scopes_catalog"]) == 12
++            assert data["result"]["ocr_available"] is True
++
++        # B. Generate single-use approval code with only ATX scope
++        post_headers = {"X-KVMD-MCP": "1", "Content-Type": "application/json"}
++        async with session.post(
++            f"{base_url}/codes/generate",
++            json={"scopes": ["atx"], "ttl_sec": 600, "label": "ATX Power Controller"},
++            headers=post_headers,
++        ) as resp:
++            assert resp.status == 200
++            code_res = await resp.json()
++            assert code_res["ok"] is True
++            code = code_res["result"]["code"]
++            assert len(code.replace("-", "")) == 12
++            assert code_res["result"]["scopes"] == ["atx"]
++
++        # C. Connect to WebSocket and verify live event stream
++        ws_url = base_url.replace("http://", "ws://") + "/ws"
++        async with session.ws_connect(
++            ws_url, headers={"Host": base_url.replace("http://", "")}
++        ) as ws:
++            # 1. First message must be snapshot
++            snap_msg = await ws.receive_json(timeout=5.0)
++            assert snap_msg["type"] == "snapshot"
++
++            # 2. Generate bearer token and verify "BEARER_CREATED" event on WS
++            async with session.post(
++                f"{base_url}/tokens/bearer",
++                json={
++                    "label": "CI Robot Agent",
++                    "scopes": ["vision", "mouse", "keyboard"],
++                    "ttl_sec": 86400,
++                },
++                headers=post_headers,
++            ) as bearer_resp:
++                assert bearer_resp.status == 200
++                b_res = await bearer_resp.json()
++                assert b_res["ok"] is True
++                token = b_res["result"]["token"]
++                token_id = b_res["result"]["token_id"]
++                assert token.startswith("pikvm_mcp_pat_")
++
++            # Verify WebSocket receives audit event
++            event_received = False
++            while True:
++                msg = await ws.receive(timeout=5.0)
++                if msg.type == WSMsgType.TEXT:
++                    data = msg.json()
++                    if (
++                        data.get("type") == "audit"
++                        and data.get("data", {}).get("category") == "BEARER_CREATED"
++                    ):
++                        event_received = True
++                        break
++            assert event_received is True
++
++        # D. Simulate HID usage on the token and verify revoke triggers HID reset
++        auth.record_tool_call(token_id=token_id, tool_name="mouse_click", scope="mouse")
++        initial_hid_resets = kvmd.hid_reset_calls
++
++        async with session.post(
++            f"{base_url}/tokens/{token_id}/revoke",
++            json={"force_hid_reset": True},
++            headers=post_headers,
++        ) as rev_resp:
++            assert rev_resp.status == 200
++            rev_res = await rev_resp.json()
++            assert rev_res["ok"] is True
++            assert rev_res["result"]["revoked"] is True
++            assert rev_res["result"]["hid_reset"] is True
++
++        assert kvmd.hid_reset_calls > initial_hid_resets
++
++        # E. Emergency Revoke All requires confirmed: true
++        async with session.post(
++            f"{base_url}/tokens/revoke_all",
++            json={"confirmed": True},
++            headers=post_headers,
++        ) as rev_all_resp:
++            assert rev_all_resp.status == 200
++            rev_all_res = await rev_all_resp.json()
++            assert rev_all_res["ok"] is True
++            assert rev_all_res["result"]["hid_reset"] is True
++
++        # F. Clear Audit Log
++        audit.publish("info", "TEST", "Test audit message")
++        assert len(audit.recent()) > 0
++        async with session.post(
++            f"{base_url}/audit/clear",
++            json={},
++            headers=post_headers,
++        ) as clear_resp:
++            assert clear_resp.status == 200
++            assert len(audit.recent()) == 0
++
++
++# =============================================================================
++# 2. Negative & Security Tests (SO_PEERCRED, CSRF, Sec-Fetch-Site, XSS)
++# =============================================================================
++
++
++@pytest.mark.asyncio
++async def test_negative_security_peercred_csrf_and_xss(
++    admin_test_server: dict[str, Any],
++) -> None:
++    """Verify unauthorized socket UID block, missing CSRF 403, and Sec-Fetch-Site enforcement."""
++    base_url = admin_test_server["base_url"]
++    config = ServerConfig(allowed_admin_uids=frozenset({0, 1000}))
++    middleware = _create_security_middleware(config)
++
++    # A. SO_PEERCRED block unauthorized local UID (e.g. kvmd-webterm UID 9999)
++    class MockSocket:
++        family = socket.AF_UNIX
++
++        def getsockopt(self, _level: int, _optname: int, _buflen: int) -> bytes:
++            return struct.pack("3i", 1234, 9999, 9999)
++
++    mock_transport = type(
++        "MockTransport",
++        (),
++        {"get_extra_info": lambda self, key: MockSocket() if key == "socket" else None},
++    )()
++
++    req = make_mocked_request("GET", "/status", transport=mock_transport)
++
++    async def dummy_handler(_request: web.Request) -> web.StreamResponse:
++        return web.Response(text="ok")
++
++    resp = await middleware(req, dummy_handler)
++    assert resp.status == 403
++
++    # B. CSRF Header missing -> 403
++    async with ClientSession() as session:
++        async with session.post(
++            f"{base_url}/codes/generate",
++            json={"scopes": ["vision"]},
++            headers={"Content-Type": "application/json"},
++        ) as post_no_csrf:
++            assert post_no_csrf.status == 403
++            err = await post_no_csrf.json()
++            assert "X-KVMD-MCP" in err["error"]
++
++        # C. Content-Type not application/json -> 415
++        async with session.post(
++            f"{base_url}/codes/generate",
++            data="raw text body",
++            headers={"X-KVMD-MCP": "1", "Content-Type": "text/plain"},
++        ) as post_bad_ctype:
++            assert post_bad_ctype.status == 415
++
++        # D. Sec-Fetch-Site: cross-site -> 403
++        async with session.post(
++            f"{base_url}/codes/generate",
++            json={"scopes": ["vision"]},
++            headers={
++                "X-KVMD-MCP": "1",
++                "Content-Type": "application/json",
++                "Sec-Fetch-Site": "cross-site",
++            },
++        ) as post_cross_site:
++            assert post_cross_site.status == 403
++
++        # E. WebSocket Origin Mismatch -> 403
++        ws_url = base_url.replace("http://", "ws://") + "/ws"
++        with pytest.raises(Exception):
++            async with session.ws_connect(
++                ws_url,
++                headers={
++                    "Host": base_url.replace("http://", ""),
++                    "Origin": "http://evil.hacker.com",
++                },
++            ):
++                pass
++
++
++# =============================================================================
++# 3. Visual & UI Verification (Playwright Headless Chromium)
++# =============================================================================
++
++
++@pytest.mark.asyncio
++async def test_visual_playwright_admin_console(
++    admin_test_server: dict[str, Any],
++) -> None:
++    """Capture required screenshots across Desktop, Tablet, and Mobile with zero errors."""
++    base_url = admin_test_server["base_url"]
++    auth: AuthStore = admin_test_server["auth"]
++    audit: AuditBus = admin_test_server["audit"]
++
++    repo_root = Path(__file__).resolve().parent.parent
++    screenshots_dir = repo_root / "docs" / "qa" / "PIKVMMCP-6" / "screenshots"
++    screenshots_dir.mkdir(parents=True, exist_ok=True)
++
++    # Seed client and token for UI display
++    xss_payload = '<script>window.__pwn=1</script>'
++    client_label = f"Admin Agent {xss_payload}"
++    _ = await auth.mint_bearer_token(
++        label=client_label,
++        scopes=["vision", "mouse", "keyboard"],
++        ttl_sec=86400,
++    )
++    token_hash = list(auth._tokens.keys())[0]
++    token_rec = auth._tokens[token_hash]
++    token_rec.last_seen_at = "2026-11-19T14:00:00"
++    token_rec.call_count = 42
++    token_rec.denied_count = 1
++
++    # Seed failure audit log
++    audit.publish(
++        severity="error",
++        category="SCOPE_DENIED",
++        message=f"Scope 'atx' denied for {xss_payload}",
++        client_label=client_label,
++        detail={"denied_scope": "atx"},
++    )
++
++    console_errors: list[str] = []
++    failed_requests: list[str] = []
++
++    eval_dims = "() => [document.documentElement.scrollWidth, window.innerWidth]"
++
++    async with async_playwright() as p:
++        browser = await p.chromium.launch(headless=True)
++        context = await browser.new_context()
++        page = await context.new_page()
++
++        page.on(
++            "console",
++            lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
++        )
++        page.on(
++            "response",
++            lambda resp: (
++                failed_requests.append(f"{resp.status} {resp.url}")
++                if resp.status >= 400
++                else None
++            ),
++        )
++
++        admin_url = f"{base_url}/"
++
++        # 1. Desktop Viewport (1920x1080)
++        await page.set_viewport_size({"width": 1920, "height": 1080})
++        t0 = time.time()
++        await page.goto(admin_url, wait_until="networkidle")
++        load_time_ms = (time.time() - t0) * 1000.0
++
++        scroll_w, inner_w = await page.evaluate(eval_dims)
++        assert scroll_w <= inner_w, (
++            f"Desktop overflow: scrollWidth {scroll_w} > innerWidth {inner_w}"
++        )
++        await page.screenshot(path=str(screenshots_dir / "responsive-desktop.png"))
++
++        # 2. Checkboxes all checked by default
++        await page.screenshot(
++            path=str(screenshots_dir / "scopes-all-checked-before.png")
++        )
++
++        # 3. Unselect all, then select ONLY atx and touch
++        await page.click("#btn-unselect-all")
++        await page.check("#scope-atx")
++        await page.check("#scope-touch")
++        await page.screenshot(
++            path=str(screenshots_dir / "scopes-atx-touch-only-after.png")
++        )
++
++        # 4. Generate OAuth Code
++        await page.click("#btn-gen-code")
++        await page.wait_for_selector("#oauth-code-display:not(.hidden)", timeout=3000)
++        await page.screenshot(
++            path=str(screenshots_dir / "oauth-code-generated-after.png")
++        )
++
++        # 5. Bearer warning collapsed before
++        assert await page.is_hidden("#bearer-drawer-content")
++        await page.screenshot(
++            path=str(screenshots_dir / "bearer-warning-collapsed-before.png")
++        )
++
++        # 6. Reveal bearer generator and generate token
++        await page.click("#btn-toggle-bearer")
++        await page.fill("#bearer-label", "Integration Test Bearer")
++        await page.click("#btn-gen-bearer")
++        await page.wait_for_selector("#modal-bearer:not(.hidden)", timeout=3000)
++        await page.screenshot(
++            path=str(screenshots_dir / "bearer-modal-revealed-after.png")
++        )
++
++        # Close bearer modal
++        await page.click("#btn-modal-close-bearer")
++
++        # 7. Connected client and failure log visible
++        await page.screenshot(
++            path=str(screenshots_dir / "client-connected-and-failure-log-before.png")
++        )
++
++        # 8. Instant Revoke of client
++        await page.click(f'button.btn-revoke[data-token-id="{token_rec.token_id}"]')
++        await asyncio.sleep(0.5)
++        await page.screenshot(path=str(screenshots_dir / "client-revoked-after.png"))
++
++        # Verify XSS script was not executed
++        pwn_val = await page.evaluate("() => window.__pwn")
++        assert pwn_val is None, "XSS execution detected!"
++
++        # 9. Tablet Viewport (768x1024)
++        await page.set_viewport_size({"width": 768, "height": 1024})
++        await asyncio.sleep(0.3)
++        scroll_w, inner_w = await page.evaluate(eval_dims)
++        assert scroll_w <= inner_w, (
++            f"Tablet overflow: scrollWidth {scroll_w} > innerWidth {inner_w}"
++        )
++        await page.screenshot(path=str(screenshots_dir / "responsive-tablet.png"))
++
++        # 10. Mobile Viewport (375x667)
++        await page.set_viewport_size({"width": 375, "height": 667})
++        await asyncio.sleep(0.3)
++        scroll_w, inner_w = await page.evaluate(eval_dims)
++        assert scroll_w <= inner_w, (
++            f"Mobile overflow: scrollWidth {scroll_w} > innerWidth {inner_w}"
++        )
++        await page.screenshot(path=str(screenshots_dir / "responsive-mobile.png"))
++
++        await browser.close()
++
++    print("FAILED REQUESTS:", failed_requests)
++    print("CONSOLE ERRORS:", console_errors)
++    assert len(console_errors) == 0, f"Found console errors: {console_errors}"
++    assert len(failed_requests) == 0, f"Found failed requests: {failed_requests}"
++    assert load_time_ms < 3000.0, f"Page load time {load_time_ms}ms exceeded 3000ms threshold"
+diff --git a/web/extras/mcp/admin/index.html b/web/extras/mcp/admin/index.html
+new file mode 100644
+index 0000000..b96f6ff
+--- /dev/null
++++ b/web/extras/mcp/admin/index.html
+@@ -0,0 +1,368 @@
++<!DOCTYPE html>
++<html lang="en">
++<head>
++  <meta charset="utf-8">
++  <meta name="viewport" content="width=device-width, initial-scale=1.0">
++  <title>PiKVM MCP Admin Console</title>
++  <link rel="stylesheet" href="../../../share/css/vars.css">
++  <link rel="stylesheet" href="../../../share/css/main.css">
++  <link rel="stylesheet" href="../../../share/css/start.css">
++  <link rel="stylesheet" href="../../../share/css/window.css">
++  <link rel="stylesheet" href="../../../share/css/modal.css">
++  <link rel="stylesheet" href="../../../share/css/user.css">
++  <link rel="stylesheet" href="./mcp.css">
++  <script type="module" src="./mcp.js"></script>
++</head>
++<body class="mcp-admin-body">
++  <main class="admin-container">
++    <header class="admin-header">
++      <div class="header-top">
++        <a href="../../" id="link-back-index" class="header-back">&larr; [ PiKVM Index ]</a>
++        <span id="ws-indicator" class="ws-badge ws-offline">&#9675; WS CONNECTING...</span>
++      </div>
++      <div class="header-brand">
++        <img src="./mcp.svg" class="header-logo" alt="PiKVM MCP Logo">
++        <div>
++          <h1 class="header-title">PiKVM MCP Admin Console</h1>
++          <p class="header-subtitle">Hardware Capability Matrix, AI Agent Onboarding, and Real-Time Telemetry</p>
++        </div>
++      </div>
++    </header>
++
++    <!-- Section 1 - Agent Onboarding (llms.txt Hero Box) -->
++    <section id="section-onboarding" class="admin-card hero-card">
++      <h2 class="card-title">Agent Onboarding &amp; Documentation</h2>
++      <p class="card-desc">Point your AI agent at llms.txt - it contains everything required to authenticate and use your selected capabilities.</p>
++      <div class="url-copy-box">
++        <input type="text" id="llms-url-input" class="text-input url-input" readonly value="/extras/mcp/llms.txt">
++        <button type="button" id="btn-copy-llms" class="btn btn-primary">Copy URL</button>
++        <a href="/extras/mcp/llms.txt" id="link-open-llms" target="_blank" class="btn btn-secondary">Open llms.txt &rarr;</a>
++      </div>
++    </section>
++
++    <!-- Section 2 - Pending Agent Requests (Dynamic) -->
++    <section id="section-pending" class="admin-card hidden">
++      <div class="card-title-row">
++        <h2 class="card-title">Pending Agent Access Requests</h2>
++        <span class="badge badge-recommended">ACTION REQUIRED</span>
++      </div>
++      <p class="card-desc">Agents waiting for interactive administrator permission.</p>
++      <div id="pending-requests-list" class="table-responsive">
++        <!-- Rendered via JS -->
++      </div>
++    </section>
++
++    <!-- Section 3 - Granular Capability Matrix (12 Checkboxes, All Checked by Default) -->
++    <section id="section-matrix" class="admin-card">
++      <div class="card-title-row">
++        <h2 class="card-title">Hardware Capability Matrix</h2>
++        <span class="badge badge-scope">12 / 12 SELECTED</span>
++      </div>
++      <p class="card-desc">Select the hardware sub-systems to expose to the agent. Unselected capabilities are blocked at the socket gateway.</p>
++      <div class="matrix-controls">
++        <button type="button" id="btn-select-all" class="btn btn-secondary btn-small">Select All</button>
++        <button type="button" id="btn-unselect-all" class="btn btn-secondary btn-small">Unselect All</button>
++        <button type="button" id="btn-preset-ro" class="btn btn-secondary btn-small">Read-Only Preset</button>
++      </div>
++      <div id="scopes-grid" class="scopes-grid">
++        <!-- Scope 1: Vision -->
++        <label class="scope-card" for="scope-vision">
++          <input type="checkbox" id="scope-vision" name="scopes" value="vision" class="scope-checkbox" checked>
++          <div class="scope-info">
++            <div class="scope-title-line">
++              <span class="scope-title">Video Stream &amp; Screenshots</span>
++            </div>
++            <div class="scope-desc">Access live video stream and capture frame buffer snapshots.</div>
++          </div>
++        </label>
++
++        <!-- Scope 2: Screen OCR -->
++        <label class="scope-card" for="scope-ocr">
++          <input type="checkbox" id="scope-ocr" name="scopes" value="ocr" class="scope-checkbox" checked>
++          <div class="scope-info">
++            <div class="scope-title-line">
++              <span class="scope-title">Screen OCR</span>
++              <span id="ocr-status-note" class="badge badge-scope hidden">STREAMER OFFLINE</span>
++            </div>
++            <div class="scope-desc">Extract text and bounding boxes from current screen video frames.</div>
++          </div>
++        </label>
++
++        <!-- Scope 3: Mouse Control -->
++        <label class="scope-card" for="scope-mouse">
++          <input type="checkbox" id="scope-mouse" name="scopes" value="mouse" class="scope-checkbox" checked>
++          <div class="scope-info">
++            <div class="scope-title-line">
++              <span class="scope-title">Mouse Control</span>
++            </div>
++            <div class="scope-desc">Send mouse movements, clicks, wheel scrolls, and positioning.</div>
++          </div>
++        </label>
++
++        <!-- Scope 4: Keyboard Input -->
++        <label class="scope-card" for="scope-keyboard">
++          <input type="checkbox" id="scope-keyboard" name="scopes" value="keyboard" class="scope-checkbox" checked>
++          <div class="scope-info">
++            <div class="scope-title-line">
++              <span class="scope-title">Keyboard Input</span>
++            </div>
++            <div class="scope-desc">Send single keystrokes, key combinations, and text typing sequences.</div>
++          </div>
++        </label>
++
++        <!-- Scope 5: Touch Input -->
++        <label class="scope-card" for="scope-touch">
++          <input type="checkbox" id="scope-touch" name="scopes" value="touch" class="scope-checkbox" checked>
++          <div class="scope-info">
++            <div class="scope-title-line">
++              <span class="scope-title">Touch Input</span>
++              <span id="btn-touch-info" class="popover-icon" title="View details on USB Absolute Pointer synthesis">?</span>
++            </div>
++            <div class="scope-desc">Emulate single and multi-touch gestures and coordinate events.</div>
++          </div>
++        </label>
++
++        <!-- Scope 6: Power & Reset (ATX) -->
++        <label class="scope-card" for="scope-atx">
++          <input type="checkbox" id="scope-atx" name="scopes" value="atx" class="scope-checkbox" checked>
++          <div class="scope-info">
++            <div class="scope-title-line">
++              <span class="scope-title">Power &amp; Reset (ATX)</span>
++            </div>
++            <div class="scope-desc">Control ATX power button, reset button, and read hardware state.</div>
++          </div>
++        </label>
++
++        <!-- Scope 7: Virtual Media (Read-Only) -->
++        <label class="scope-card" for="scope-msd_ro">
++          <input type="checkbox" id="scope-msd_ro" name="scopes" value="msd_ro" class="scope-checkbox" checked>
++          <div class="scope-info">
++            <div class="scope-title-line">
++              <span class="scope-title">Virtual Media (Read-Only)</span>
++            </div>
++            <div class="scope-desc">Mount and view status of read-only virtual CD-ROM/flash drives.</div>
++          </div>
++        </label>
++
++        <!-- Scope 8: Virtual Media (Read-Write / Download) -->
++        <label class="scope-card" for="scope-msd_rwd">
++          <input type="checkbox" id="scope-msd_rwd" name="scopes" value="msd_rwd" class="scope-checkbox" checked>
++          <div class="scope-info">
++            <div class="scope-title-line">
++              <span class="scope-title">Virtual Media (Read-Write / Download)</span>
++            </div>
++            <div class="scope-desc">Mount read-write virtual flash drives and download disk images.</div>
++          </div>
++        </label>
++
++        <!-- Scope 9: GPIO Channels -->
++        <label class="scope-card" for="scope-gpio">
++          <input type="checkbox" id="scope-gpio" name="scopes" value="gpio" class="scope-checkbox" checked>
++          <div class="scope-info">
++            <div class="scope-title-line">
++              <span class="scope-title">GPIO Channels</span>
++            </div>
++            <div class="scope-desc">Inspect and trigger configured GPIO pins and relays.</div>
++          </div>
++        </label>
++
++        <!-- Scope 10: HDMI / USB Switches -->
++        <label class="scope-card" for="scope-switch">
++          <input type="checkbox" id="scope-switch" name="scopes" value="switch" class="scope-checkbox" checked>
++          <div class="scope-info">
++            <div class="scope-title-line">
++              <span class="scope-title">HDMI / USB Switches</span>
++            </div>
++            <div class="scope-desc">Select active HDMI video inputs and USB matrix routes.</div>
++          </div>
++        </label>
++
++        <!-- Scope 11: HID Configuration -->
++        <label class="scope-card" for="scope-hid_config">
++          <input type="checkbox" id="scope-hid_config" name="scopes" value="hid_config" class="scope-checkbox" checked>
++          <div class="scope-info">
++            <div class="scope-title-line">
++              <span class="scope-title">HID Configuration</span>
++            </div>
++            <div class="scope-desc">Read and modify keyboard/mouse HID emulation settings and layouts.</div>
++          </div>
++        </label>
++
++        <!-- Scope 12: PiKVM System Health -->
++        <label class="scope-card" for="scope-system">
++          <input type="checkbox" id="scope-system" name="scopes" value="system" class="scope-checkbox" checked>
++          <div class="scope-info">
++            <div class="scope-title-line">
++              <span class="scope-title">PiKVM System Health</span>
++            </div>
++            <div class="scope-desc">Inspect system health, temperature, uptime, and daemon status.</div>
++          </div>
++        </label>
++      </div>
++    </section>
++
++    <!-- Section 4 - Bidirectional OAuth / One-Time Approval Code (Recommended) -->
++    <section id="section-oauth" class="admin-card highlight-card">
++      <div class="card-title-row">
++        <h2 class="card-title">One-Time OAuth Approval Code</h2>
++        <span class="badge badge-recommended">RECOMMENDED</span>
++      </div>
++      <p class="card-desc">Generate a single-use 12-character authorization code for agent handshake at the approval portal.</p>
++      <div class="form-row">
++        <label for="code-ttl">Session TTL:</label>
++        <select id="code-ttl" class="select-input">
++          <option value="3600">1 hour</option>
++          <option value="28800">8 hours</option>
++          <option value="86400" selected>24 hours (default)</option>
++          <option value="604800">7 days</option>
++        </select>
++        <label for="code-label">Agent Label (optional):</label>
++        <input type="text" id="code-label" class="text-input" placeholder="e.g. Claude Code Desktop" maxlength="64">
++        <button type="button" id="btn-gen-code" class="btn btn-primary">Generate OAuth Code</button>
++      </div>
++
++      <div id="oauth-code-display" class="code-output-card hidden">
++        <div>
++          <div class="card-desc">Present this code at the approval portal:</div>
++          <span id="oauth-code-value" class="code-value text-mono"></span>
++          <div id="oauth-code-timer" class="code-timer"></div>
++        </div>
++        <div class="code-actions">
++          <button type="button" id="btn-copy-code" class="btn btn-secondary">Copy Code</button>
++          <a href="/extras/mcp/approve" id="link-approve-portal" class="btn btn-secondary" target="_blank">Open Approval Portal &rarr;</a>
++        </div>
++      </div>
++    </section>
++
++    <!-- Section 5 - Bearer Auth (Not Recommended - Collapsed Warning Drawer) -->
++    <section id="section-bearer" class="admin-card danger-outline">
++      <div class="warning-banner">
++        <div>
++          <span class="badge badge-danger">NOT RECOMMENDED</span>
++          <p class="warning-text">WARNING: Static Bearer tokens bypass interactive user consent and persist until expiration. Use OAuth approval codes whenever possible.</p>
++        </div>
++        <button type="button" id="btn-toggle-bearer" class="btn btn-warning btn-small">Show Bearer Token Generator &darr;</button>
++      </div>
++
++      <div id="bearer-drawer-content" class="hidden">
++        <h3 class="card-title">Static Bearer Token Generator</h3>
++        <p class="card-desc">Creates a persistent Bearer personal access token for automated CI/CD environments.</p>
++        <div class="form-row">
++          <label for="bearer-label">Client Label (required):</label>
++          <input type="text" id="bearer-label" class="text-input" placeholder="e.g. CI-Runner-01" maxlength="64">
++          <label for="bearer-ttl">Token Validity:</label>
++          <select id="bearer-ttl" class="select-input">
++            <option value="86400" selected>24 hours</option>
++            <option value="604800">7 days</option>
++            <option value="2592000">30 days</option>
++            <option value="0">Permanent (No expiry)</option>
++          </select>
++          <button type="button" id="btn-gen-bearer" class="btn btn-danger">Generate Bearer Token...</button>
++        </div>
++      </div>
++    </section>
++
++    <!-- Section 6 - Connected Clients & Active Tokens (Real-Time via WS) -->
++    <section id="section-clients" class="admin-card">
++      <div class="card-title-row">
++        <h2 class="card-title">Connected Clients &amp; Active Tokens</h2>
++        <button type="button" id="btn-revoke-all" class="btn btn-danger btn-small">Emergency Revoke All</button>
++      </div>
++      <p class="card-desc">Real-time status of all active OAuth sessions and static Bearer tokens.</p>
++      <div class="table-responsive">
++        <table id="table-tokens" class="data-table">
++          <thead>
++            <tr>
++              <th>Client / Label</th>
++              <th>Kind</th>
++              <th>Status</th>
++              <th>Scopes</th>
++              <th>Activity</th>
++              <th>Last Seen</th>
++              <th>Action</th>
++            </tr>
++          </thead>
++          <tbody id="tokens-tbody">
++            <tr id="tokens-empty">
++              <td colspan="7" class="text-center text-muted">No active tokens or connected agents.</td>
++            </tr>
++          </tbody>
++        </table>
++      </div>
++    </section>
++
++    <!-- Section 7 - Live Failure & Security Audit Log -->
++    <section id="section-audit" class="admin-card">
++      <div class="card-title-row">
++        <h2 class="card-title">Live Failure &amp; Security Audit Log</h2>
++        <div>
++          <button type="button" id="btn-pause-log" class="btn btn-secondary btn-small">Pause</button>
++          <button type="button" id="btn-export-log" class="btn btn-secondary btn-small">Export JSON</button>
++          <button type="button" id="btn-clear-log" class="btn btn-secondary btn-small">Clear</button>
++        </div>
++      </div>
++      <div class="filter-row">
++        <div class="pill-group">
++          <button type="button" id="pill-all" class="pill pill-active">All</button>
++          <button type="button" id="pill-failures" class="pill">Failures Only</button>
++          <button type="button" id="pill-auth" class="pill">Auth Rejections</button>
++          <button type="button" id="pill-scope" class="pill">Scope Denials</button>
++          <button type="button" id="pill-kvmd" class="pill">KVMD Errors</button>
++        </div>
++      </div>
++      <div id="log-entries" class="log-entries-box">
++        <!-- Rendered via JS -->
++      </div>
++    </section>
++  </main>
++
++  <!-- Bearer Token Modal -->
++  <div id="modal-bearer" class="modal-backdrop hidden">
++    <div class="modal-dialog">
++      <h3 class="modal-header">Static Bearer Token Generated</h3>
++      <div class="modal-warning">
++        WARNING: This token is displayed only ONCE and cannot be recovered later. Store it securely.
++      </div>
++      <label>HTTP Authorization Header:</label>
++      <code id="bearer-token-val" class="code-block text-mono"></code>
++      <div class="modal-actions">
++        <button type="button" id="btn-copy-bearer" class="btn btn-primary">Copy Header</button>
++      </div>
++      <label>MCP Servers Client Config (claude_desktop_config.json):</label>
++      <pre id="bearer-json-config" class="json-block text-mono"></pre>
++      <div class="modal-actions">
++        <button type="button" id="btn-copy-bearer-json" class="btn btn-secondary">Copy JSON</button>
++        <button type="button" id="btn-modal-revoke-bearer" class="btn btn-danger">Revoke Immediately</button>
++        <button type="button" id="btn-modal-close-bearer" class="btn btn-secondary">Close</button>
++      </div>
++    </div>
++  </div>
++
++  <!-- Emergency Revoke All Modal -->
++  <div id="modal-revoke-all" class="modal-backdrop hidden">
++    <div class="modal-dialog">
++      <h3 class="modal-header">Emergency Revoke All Tokens</h3>
++      <div class="modal-warning">
++        Are you sure you want to revoke ALL active agent tokens? This will immediately terminate all client connections and reset HID mouse/keyboard failsafe.
++      </div>
++      <div class="modal-actions">
++        <button type="button" id="btn-confirm-revoke-all" class="btn btn-danger">Confirm Emergency Revoke</button>
++        <button type="button" id="btn-cancel-revoke-all" class="btn btn-secondary">Cancel</button>
++      </div>
++    </div>
++  </div>
++
++  <!-- Touch Info Popover Modal -->
++  <div id="modal-touch-info" class="modal-backdrop hidden">
++    <div class="modal-dialog">
++      <h3 class="modal-header">Touch Input Information</h3>
++      <p class="card-desc">
++        PiKVM USB Absolute Pointer synthesis translates high-level multi-touch coordinate gestures (tap, swipe, long press) into native absolute HID mouse/tablet reports accepted by all modern operating systems.
++      </p>
++      <div class="modal-actions">
++        <button type="button" id="btn-close-touch-info" class="btn btn-secondary">Close</button>
++      </div>
++    </div>
++  </div>
++</body>
++</html>
+diff --git a/web/extras/mcp/admin/mcp.css b/web/extras/mcp/admin/mcp.css
+new file mode 100644
+index 0000000..3a6fabf
+--- /dev/null
++++ b/web/extras/mcp/admin/mcp.css
+@@ -0,0 +1,688 @@
++/* PiKVM MCP Admin Console Stylesheet */
++
++:root {
++  --mcp-bg: #151b23;
++  --mcp-card-bg: #1f2937;
++  --mcp-card-border: #374151;
++  --mcp-text: #f3f4f6;
++  --mcp-muted: #9ca3af;
++  --mcp-accent: #3b82f6;
++  --mcp-accent-hover: #2563eb;
++  --mcp-danger: #ef4444;
++  --mcp-danger-hover: #dc2626;
++  --mcp-warning: #f59e0b;
++  --mcp-success: #10b981;
++}
++
++body.mcp-admin-body {
++  margin: 0;
++  padding: 0;
++  background-color: var(--mcp-bg);
++  color: var(--mcp-text);
++  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
++  line-height: 1.5;
++}
++
++.admin-container {
++  max-width: 1200px;
++  margin: 0 auto;
++  padding: 24px 16px;
++  box-sizing: border-box;
++}
++
++/* Header */
++.admin-header {
++  margin-bottom: 24px;
++}
++
++.header-top {
++  display: flex;
++  justify-content: space-between;
++  align-items: center;
++  margin-bottom: 12px;
++  flex-wrap: wrap;
++  gap: 8px;
++}
++
++.header-back {
++  color: var(--mcp-accent);
++  text-decoration: none;
++  font-size: 0.95em;
++}
++
++.header-back:hover {
++  text-decoration: underline;
++}
++
++.header-brand {
++  display: flex;
++  align-items: center;
++  gap: 12px;
++}
++
++.header-logo {
++  width: 40px;
++  height: 40px;
++}
++
++.header-title {
++  margin: 0;
++  font-size: 1.8em;
++  font-weight: 700;
++  color: #ffffff;
++}
++
++.header-subtitle {
++  margin: 4px 0 0 0;
++  color: var(--mcp-muted);
++  font-size: 0.95em;
++}
++
++/* WS indicator badge */
++.ws-badge {
++  font-size: 0.85em;
++  font-weight: 600;
++  padding: 4px 10px;
++  border-radius: 9999px;
++  display: inline-flex;
++  align-items: center;
++  gap: 6px;
++  text-transform: uppercase;
++}
++
++.ws-online {
++  background-color: rgba(16, 185, 129, 0.2);
++  color: #34d399;
++  border: 1px solid #059669;
++}
++
++.ws-offline {
++  background-color: rgba(239, 68, 68, 0.2);
++  color: #f87171;
++  border: 1px solid #b91c1c;
++}
++
++/* Common Card Styles */
++.admin-card {
++  background-color: var(--mcp-card-bg);
++  border: 1px solid var(--mcp-card-border);
++  border-radius: 8px;
++  padding: 20px;
++  margin-bottom: 24px;
++  box-sizing: border-box;
++}
++
++.card-title-row {
++  display: flex;
++  justify-content: space-between;
++  align-items: center;
++  margin-bottom: 16px;
++  flex-wrap: wrap;
++  gap: 8px;
++}
++
++.card-title {
++  margin: 0;
++  font-size: 1.25em;
++  font-weight: 600;
++  color: #ffffff;
++}
++
++.card-desc {
++  color: var(--mcp-muted);
++  font-size: 0.9em;
++  margin: 0 0 16px 0;
++}
++
++/* Section 1 Hero */
++.hero-card {
++  border-left: 4px solid var(--mcp-accent);
++}
++
++.url-copy-box {
++  display: flex;
++  gap: 8px;
++  margin-top: 12px;
++  flex-wrap: wrap;
++}
++
++.text-input {
++  background-color: #111827;
++  border: 1px solid var(--mcp-card-border);
++  border-radius: 6px;
++  color: #f3f4f6;
++  padding: 8px 12px;
++  font-size: 0.95em;
++  outline: none;
++  box-sizing: border-box;
++}
++
++.text-input:focus {
++  border-color: var(--mcp-accent);
++}
++
++.url-input {
++  flex: 1;
++  min-width: 260px;
++  font-family: monospace;
++}
++
++/* Buttons */
++.btn {
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  padding: 8px 16px;
++  font-size: 0.9em;
++  font-weight: 600;
++  border-radius: 6px;
++  border: none;
++  cursor: pointer;
++  text-decoration: none;
++  transition: background-color 0.15s ease;
++  white-space: nowrap;
++}
++
++.btn:disabled {
++  opacity: 0.5;
++  cursor: not-allowed;
++}
++
++.btn-primary {
++  background-color: var(--mcp-accent);
++  color: #ffffff;
++}
++
++.btn-primary:hover:not(:disabled) {
++  background-color: var(--mcp-accent-hover);
++}
++
++.btn-secondary {
++  background-color: #374151;
++  color: #f3f4f6;
++}
++
++.btn-secondary:hover:not(:disabled) {
++  background-color: #4b5563;
++}
++
++.btn-danger {
++  background-color: var(--mcp-danger);
++  color: #ffffff;
++}
++
++.btn-danger:hover:not(:disabled) {
++  background-color: var(--mcp-danger-hover);
++}
++
++.btn-warning {
++  background-color: var(--mcp-warning);
++  color: #111827;
++}
++
++.btn-warning:hover:not(:disabled) {
++  background-color: #d97706;
++}
++
++.btn-small {
++  padding: 4px 10px;
++  font-size: 0.8em;
++}
++
++/* Badges */
++.badge {
++  display: inline-block;
++  padding: 2px 8px;
++  border-radius: 4px;
++  font-size: 0.75em;
++  font-weight: 700;
++  text-transform: uppercase;
++}
++
++.badge-recommended {
++  background-color: rgba(59, 130, 246, 0.2);
++  color: #60a5fa;
++  border: 1px solid #2563eb;
++}
++
++.badge-danger {
++  background-color: rgba(239, 68, 68, 0.2);
++  color: #f87171;
++  border: 1px solid #b91c1c;
++}
++
++.badge-scope {
++  background-color: #374151;
++  color: #e5e7eb;
++}
++
++.badge-status {
++  padding: 3px 8px;
++  border-radius: 12px;
++  font-size: 0.8em;
++  font-weight: 600;
++}
++
++.status-running {
++  background-color: rgba(245, 158, 11, 0.2);
++  color: #fbbf24;
++  border: 1px solid #d97706;
++}
++
++.status-connected {
++  background-color: rgba(16, 185, 129, 0.2);
++  color: #34d399;
++  border: 1px solid #059669;
++}
++
++.status-idle {
++  background-color: rgba(156, 163, 175, 0.2);
++  color: #9ca3af;
++  border: 1px solid #6b7280;
++}
++
++/* Scopes Grid */
++.matrix-controls {
++  display: flex;
++  gap: 8px;
++  margin-bottom: 16px;
++  flex-wrap: wrap;
++}
++
++.scopes-grid {
++  display: grid;
++  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
++  gap: 12px;
++}
++
++.scope-card {
++  background-color: #111827;
++  border: 1px solid var(--mcp-card-border);
++  border-radius: 6px;
++  padding: 12px;
++  display: flex;
++  align-items: flex-start;
++  gap: 10px;
++  cursor: pointer;
++  transition: border-color 0.15s ease;
++}
++
++.scope-card:hover {
++  border-color: var(--mcp-accent);
++}
++
++.scope-checkbox {
++  margin-top: 3px;
++  cursor: pointer;
++  width: 16px;
++  height: 16px;
++}
++
++.scope-info {
++  flex: 1;
++}
++
++.scope-title-line {
++  display: flex;
++  align-items: center;
++  gap: 6px;
++  margin-bottom: 4px;
++}
++
++.scope-title {
++  font-weight: 600;
++  font-size: 0.95em;
++  color: #ffffff;
++}
++
++.scope-desc {
++  font-size: 0.8em;
++  color: var(--mcp-muted);
++  line-height: 1.3;
++}
++
++.popover-icon {
++  display: inline-block;
++  cursor: pointer;
++  color: var(--mcp-accent);
++  font-weight: 700;
++  font-size: 0.85em;
++  border-radius: 50%;
++  border: 1px solid var(--mcp-accent);
++  width: 16px;
++  height: 16px;
++  line-height: 16px;
++  text-align: center;
++}
++
++/* OAuth & Code Generator */
++.highlight-card {
++  border-top: 3px solid var(--mcp-accent);
++}
++
++.form-row {
++  display: flex;
++  gap: 12px;
++  align-items: center;
++  flex-wrap: wrap;
++  margin-bottom: 16px;
++}
++
++.select-input {
++  background-color: #111827;
++  border: 1px solid var(--mcp-card-border);
++  border-radius: 6px;
++  color: #f3f4f6;
++  padding: 8px 12px;
++  font-size: 0.95em;
++  outline: none;
++}
++
++.code-output-card {
++  background-color: #111827;
++  border: 1px solid #10b981;
++  border-radius: 6px;
++  padding: 16px;
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  flex-wrap: wrap;
++  gap: 12px;
++}
++
++.code-value {
++  font-size: 1.6em;
++  font-weight: 700;
++  letter-spacing: 2px;
++  color: #34d399;
++}
++
++.code-timer {
++  font-size: 0.9em;
++  color: var(--mcp-muted);
++}
++
++.code-actions {
++  display: flex;
++  gap: 8px;
++}
++
++/* Bearer Section */
++.danger-outline {
++  border: 1px solid #7f1d1d;
++}
++
++.warning-banner {
++  background-color: rgba(245, 158, 11, 0.1);
++  border-left: 4px solid var(--mcp-warning);
++  padding: 12px 16px;
++  border-radius: 4px;
++  margin-bottom: 12px;
++  display: flex;
++  justify-content: space-between;
++  align-items: center;
++  flex-wrap: wrap;
++  gap: 10px;
++}
++
++.warning-text {
++  font-size: 0.9em;
++  color: #fde68a;
++  margin: 0;
++}
++
++/* Tables */
++.table-responsive {
++  width: 100%;
++  overflow-x: auto;
++}
++
++.data-table {
++  width: 100%;
++  border-collapse: collapse;
++  font-size: 0.9em;
++}
++
++.data-table th,
++.data-table td {
++  padding: 10px 12px;
++  text-align: left;
++  border-bottom: 1px solid var(--mcp-card-border);
++}
++
++.data-table th {
++  background-color: #111827;
++  color: var(--mcp-muted);
++  font-weight: 600;
++  text-transform: uppercase;
++  font-size: 0.75em;
++  letter-spacing: 0.5px;
++}
++
++.data-table tr:hover {
++  background-color: rgba(55, 65, 81, 0.4);
++}
++
++/* Audit Log */
++.filter-row {
++  display: flex;
++  gap: 8px;
++  align-items: center;
++  justify-content: space-between;
++  flex-wrap: wrap;
++  margin-bottom: 12px;
++}
++
++.pill-group {
++  display: flex;
++  gap: 6px;
++  flex-wrap: wrap;
++}
++
++.pill {
++  background-color: #111827;
++  border: 1px solid var(--mcp-card-border);
++  color: var(--mcp-muted);
++  border-radius: 9999px;
++  padding: 4px 12px;
++  font-size: 0.8em;
++  font-weight: 600;
++  cursor: pointer;
++  transition: all 0.15s ease;
++}
++
++.pill-active,
++.pill:hover {
++  background-color: var(--mcp-accent);
++  color: #ffffff;
++  border-color: var(--mcp-accent);
++}
++
++.log-entries-box {
++  background-color: #0b0f19;
++  border: 1px solid var(--mcp-card-border);
++  border-radius: 6px;
++  padding: 12px;
++  max-height: 380px;
++  overflow-y: auto;
++  font-family: monospace;
++  font-size: 0.85em;
++}
++
++.log-entry {
++  padding: 6px 0;
++  border-bottom: 1px solid #1f2937;
++  display: flex;
++  gap: 8px;
++  align-items: baseline;
++  flex-wrap: wrap;
++}
++
++.log-entry:last-child {
++  border-bottom: none;
++}
++
++.log-ts {
++  color: var(--mcp-muted);
++  font-size: 0.85em;
++}
++
++.log-badge {
++  padding: 1px 6px;
++  border-radius: 3px;
++  font-size: 0.75em;
++  font-weight: 700;
++}
++
++.log-info {
++  background-color: rgba(59, 130, 246, 0.2);
++  color: #60a5fa;
++}
++
++.log-warning {
++  background-color: rgba(245, 158, 11, 0.2);
++  color: #fbbf24;
++}
++
++.log-error {
++  background-color: rgba(239, 68, 68, 0.2);
++  color: #f87171;
++}
++
++.log-msg {
++  color: #e5e7eb;
++}
++
++.log-meta {
++  color: var(--mcp-muted);
++  font-size: 0.8em;
++}
++
++/* Modals */
++.modal-backdrop {
++  position: fixed;
++  top: 0;
++  left: 0;
++  width: 100vw;
++  height: 100vh;
++  background-color: rgba(0, 0, 0, 0.75);
++  display: flex;
++  align-items: center;
++  justify-content: center;
++  z-index: 1000;
++  padding: 16px;
++  box-sizing: border-box;
++}
++
++.modal-dialog {
++  background-color: var(--mcp-card-bg);
++  border: 1px solid var(--mcp-card-border);
++  border-radius: 8px;
++  max-width: 600px;
++  width: 100%;
++  padding: 24px;
++  box-sizing: border-box;
++  box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.5);
++}
++
++.modal-header {
++  margin-top: 0;
++  margin-bottom: 12px;
++  font-size: 1.3em;
++  color: #ffffff;
++}
++
++.modal-warning {
++  background-color: rgba(239, 68, 68, 0.15);
++  border-left: 4px solid var(--mcp-danger);
++  padding: 8px 12px;
++  margin-bottom: 16px;
++  font-size: 0.85em;
++  color: #fca5a5;
++}
++
++.code-block {
++  display: block;
++  background-color: #111827;
++  border: 1px solid var(--mcp-card-border);
++  border-radius: 6px;
++  padding: 12px;
++  word-break: break-all;
++  font-size: 0.9em;
++  color: #38bdf8;
++  margin-bottom: 16px;
++}
++
++.json-block {
++  background-color: #111827;
++  border: 1px solid var(--mcp-card-border);
++  border-radius: 6px;
++  padding: 12px;
++  overflow-x: auto;
++  font-size: 0.85em;
++  color: #e5e7eb;
++  margin-bottom: 16px;
++}
++
++.modal-actions {
++  display: flex;
++  gap: 10px;
++  justify-content: flex-end;
++  flex-wrap: wrap;
++}
++
++/* Utilities */
++.hidden {
++  display: none !important;
++}
++
++.text-mono {
++  font-family: monospace;
++}
++
++.text-center {
++  text-align: center;
++}
++
++.text-muted {
++  color: var(--mcp-muted);
++}
++
++.token-prefix-sub {
++  font-size: 0.8em;
++}
++
++.empty-log-msg {
++  padding: 16px 0;
++}
++
++/* Mobile Responsiveness (375x667, 768x1024) */
++@media (max-width: 768px) {
++  .admin-container {
++    padding: 16px 10px;
++  }
++
++  .header-title {
++    font-size: 1.4em;
++  }
++
++  .scopes-grid {
++    grid-template-columns: 1fr;
++  }
++
++  .url-copy-box,
++  .form-row {
++    flex-direction: column;
++    align-items: stretch;
++  }
++
++  .code-output-card {
++    flex-direction: column;
++    align-items: flex-start;
++  }
++
++  .filter-row {
++    flex-direction: column;
++    align-items: flex-start;
++  }
++}
+diff --git a/web/extras/mcp/admin/mcp.js b/web/extras/mcp/admin/mcp.js
+new file mode 100644
+index 0000000..46c1b78
+--- /dev/null
++++ b/web/extras/mcp/admin/mcp.js
+@@ -0,0 +1,785 @@
++"use strict";
++
++// PiKVM MCP Admin Console Client Logic
++
++let __status = {
++  scopes_catalog: [],
++  ocr_available: true,
++  active_codes: [],
++  pending_requests: [],
++  tokens: [],
++  audit_events: []
++};
++
++let __auditBuffer = [];
++let __activeFilter = "all";
++let __isLogPaused = false;
++let __ws = null;
++let __codeTimerInterval = null;
++let __lastCreatedTokenId = null;
++
++function escapeHtml(text) {
++  if (text === null || text === undefined) return "";
++  return String(text)
++    .replace(/&/g, "&amp;")
++    .replace(/</g, "&lt;")
++    .replace(/>/g, "&gt;")
++    .replace(/"/g, "&quot;")
++    .replace(/'/g, "&#39;");
++}
++
++function getApiPrefix() {
++  const path = window.location.pathname;
++  if (path.includes("/extras/mcp/admin")) {
++    return "/extras/mcp/admin";
++  }
++  if (path.includes("/admin")) {
++    return "/admin";
++  }
++  return "";
++}
++
++async function apiRequest(method, endpoint, body = null) {
++  const prefix = getApiPrefix();
++  const url = `${prefix}${endpoint}`;
++  const headers = {
++    "X-KVMD-MCP": "1"
++  };
++  if (body !== null) {
++    headers["Content-Type"] = "application/json";
++  }
++  const opts = {
++    method,
++    headers
++  };
++  if (body !== null) {
++    opts.body = JSON.stringify(body);
++  }
++
++  const resp = await fetch(url, opts);
++  if (!resp.ok) {
++    const errData = await resp.json().catch(() => ({ error: `HTTP ${resp.status}` }));
++    throw new Error(errData.error || `HTTP ${resp.status}`);
++  }
++  return await resp.json();
++}
++
++function getSelectedScopes() {
++  const checkboxes = document.querySelectorAll('input[name="scopes"]:checked');
++  const scopes = [];
++  checkboxes.forEach((cb) => {
++    scopes.push(cb.value);
++  });
++  return scopes;
++}
++
++function updateMatrixCoupledRules(changedScope, isChecked) {
++  const msdRoCb = document.getElementById("scope-msd_ro");
++  const msdRwdCb = document.getElementById("scope-msd_rwd");
++
++  if (changedScope === "msd_rwd" && isChecked && msdRoCb) {
++    msdRoCb.checked = true;
++  } else if (changedScope === "msd_ro" && !isChecked && msdRwdCb) {
++    msdRwdCb.checked = false;
++  }
++}
++
++function updateMatrixState() {
++  const selected = getSelectedScopes();
++  const badge = document.querySelector("#section-matrix .badge-scope");
++  if (badge) {
++    badge.textContent = `${selected.length} / 12 SELECTED`;
++  }
++
++  const btnGenCode = document.getElementById("btn-gen-code");
++  const btnGenBearer = document.getElementById("btn-gen-bearer");
++  const disabled = selected.length === 0;
++
++  if (btnGenCode) btnGenCode.disabled = disabled;
++  if (btnGenBearer) btnGenBearer.disabled = disabled;
++}
++
++function renderPendingRequests(requests) {
++  const section = document.getElementById("section-pending");
++  const container = document.getElementById("pending-requests-list");
++  if (!section || !container) return;
++
++  if (!requests || requests.length === 0) {
++    section.classList.add("hidden");
++    container.innerHTML = "";
++    return;
++  }
++
++  section.classList.remove("hidden");
++  let html = `
++    <table class="data-table">
++      <thead>
++        <tr>
++          <th>Client Name</th>
++          <th>Requested Scopes</th>
++          <th>Remote IP</th>
++          <th>Actions</th>
++        </tr>
++      </thead>
++      <tbody>
++  `;
++
++  requests.forEach((req) => {
++    const scopesList = (req.requested_scopes || []).join(", ");
++    html += `
++      <tr>
++        <td><strong>${escapeHtml(req.client_name)}</strong></td>
++        <td><span class="badge badge-scope">${escapeHtml(scopesList)}</span></td>
++        <td><code>${escapeHtml(req.remote_ip || "local")}</code></td>
++        <td>
++          <button type="button" class="btn btn-secondary btn-small btn-load-scopes" data-scopes="${escapeHtml(scopesList)}">Load Requested Scopes</button>
++          <button type="button" class="btn btn-primary btn-small btn-approve-request" data-id="${escapeHtml(req.pending_id)}">Approve</button>
++          <button type="button" class="btn btn-danger btn-small btn-reject-request" data-id="${escapeHtml(req.pending_id)}">Reject</button>
++        </td>
++      </tr>
++    `;
++  });
++
++  html += "</tbody></table>";
++  container.innerHTML = html;
++
++  // Bind pending actions
++  container.querySelectorAll(".btn-load-scopes").forEach((btn) => {
++    btn.addEventListener("click", () => {
++      const raw = btn.getAttribute("data-scopes") || "";
++      const scopes = raw.split(",").map((s) => s.trim());
++      document.querySelectorAll('input[name="scopes"]').forEach((cb) => {
++        cb.checked = scopes.includes(cb.value);
++      });
++      updateMatrixState();
++    });
++  });
++
++  container.querySelectorAll(".btn-approve-request").forEach((btn) => {
++    btn.addEventListener("click", async () => {
++      const pendingId = btn.getAttribute("data-id");
++      try {
++        const scopes = getSelectedScopes();
++        await apiRequest("POST", `/requests/${pendingId}/approve`, { scopes });
++        loadStatus();
++      } catch (err) {
++        alert(`Approve failed: ${err.message}`);
++      }
++    });
++  });
++
++  container.querySelectorAll(".btn-reject-request").forEach((btn) => {
++    btn.addEventListener("click", async () => {
++      const pendingId = btn.getAttribute("data-id");
++      try {
++        await apiRequest("POST", `/requests/${pendingId}/reject`, {});
++        loadStatus();
++      } catch (err) {
++        alert(`Reject failed: ${err.message}`);
++      }
++    });
++  });
++}
++
++function renderTokensTable(tokens) {
++  const tbody = document.getElementById("tokens-tbody");
++  if (!tbody) return;
++
++  if (!tokens || tokens.length === 0) {
++    tbody.innerHTML = `
++      <tr id="tokens-empty">
++        <td colspan="7" class="text-center text-muted">No active tokens or connected agents.</td>
++      </tr>
++    `;
++    return;
++  }
++
++  let html = "";
++  tokens.forEach((t) => {
++    let statusPill = "";
++    if (t.active_tool) {
++      statusPill = `<span class="badge-status status-running">&#9889; RUNNING: ${escapeHtml(t.active_tool)}</span>`;
++    } else if (t.last_seen_at) {
++      statusPill = '<span class="badge-status status-connected">&#9679; CONNECTED</span>';
++    } else {
++      statusPill = '<span class="badge-status status-idle">&#9675; IDLE</span>';
++    }
++
++    const scopesCount = t.scopes ? t.scopes.length : 0;
++    const scopesTitle = t.scopes ? t.scopes.join(", ") : "";
++    const lastSeen = t.last_seen_at ? t.last_seen_at.replace("T", " ").slice(0, 19) : "Never";
++    const ipStr = t.last_ip ? ` (${escapeHtml(t.last_ip)})` : "";
++
++    html += `
++      <tr data-token-id="${escapeHtml(t.token_id)}">
++        <td>
++          <strong>${escapeHtml(t.label || t.client_id)}</strong>
++          <div class="text-muted text-mono token-prefix-sub">${escapeHtml(t.token_prefix || t.token_id)}</div>
++        </td>
++        <td><span class="badge badge-scope">${escapeHtml((t.kind || "oauth").toUpperCase())}</span></td>
++        <td>${statusPill}</td>
++        <td><span class="badge badge-scope" title="${escapeHtml(scopesTitle)}">${scopesCount} / 12</span></td>
++        <td>calls: ${t.call_count || 0} / denies: ${t.denied_count || 0}</td>
++        <td>${escapeHtml(lastSeen)}${ipStr}</td>
++        <td>
++          <button type="button" class="btn btn-danger btn-small btn-revoke" data-token-id="${escapeHtml(t.token_id)}">Revoke</button>
++        </td>
++      </tr>
++    `;
++  });
++
++  tbody.innerHTML = html;
++
++  tbody.querySelectorAll(".btn-revoke").forEach((btn) => {
++    btn.addEventListener("click", async () => {
++      const tokenId = btn.getAttribute("data-token-id");
++      if (!tokenId) return;
++      try {
++        await apiRequest("POST", `/tokens/${tokenId}/revoke`, { force_hid_reset: true });
++        loadStatus();
++      } catch (err) {
++        alert(`Revoke failed: ${err.message}`);
++      }
++    });
++  });
++}
++
++function renderAuditLog() {
++  const container = document.getElementById("log-entries");
++  if (!container) return;
++
++  const filtered = __auditBuffer.filter((ev) => {
++    if (__activeFilter === "failures") {
++      const sev = (ev.severity || "").toLowerCase();
++      return sev === "warn" || sev === "warning" || sev === "error" || sev === "critical";
++    }
++    if (__activeFilter === "auth") {
++      const cat = (ev.category || "").toUpperCase();
++      return cat.includes("AUTH") || cat.includes("REJECT") || cat.includes("DENIED");
++    }
++    if (__activeFilter === "scope") {
++      const cat = (ev.category || "").toUpperCase();
++      const msg = (ev.message || "").toUpperCase();
++      return cat.includes("SCOPE") || msg.includes("SCOPE");
++    }
++    if (__activeFilter === "kvmd") {
++      const cat = (ev.category || "").toUpperCase();
++      return cat.includes("KVMD") || cat.includes("FAILSAFE") || cat.includes("HID");
++    }
++    return true;
++  });
++
++  if (filtered.length === 0) {
++    container.innerHTML = '<div class="text-muted text-center empty-log-msg">No audit log entries.</div>';
++    return;
++  }
++
++  let html = "";
++  filtered.forEach((ev) => {
++    const sev = (ev.severity || "info").toLowerCase();
++    let badgeClass = "log-info";
++    if (sev === "warn" || sev === "warning") badgeClass = "log-warning";
++    if (sev === "error" || sev === "critical") badgeClass = "log-error";
++
++    const ts = ev.iso_utc ? ev.iso_utc.slice(11, 19) : "";
++    const clientStr = ev.client_label ? ` [${escapeHtml(ev.client_label)}]` : "";
++
++    html += `
++      <div class="log-entry">
++        <span class="log-ts">${escapeHtml(ts)}</span>
++        <span class="log-badge ${badgeClass}">${escapeHtml((ev.severity || "INFO").toUpperCase())}</span>
++        <strong class="log-meta">${escapeHtml(ev.category || "AUDIT")}</strong>
++        <span class="log-msg">${escapeHtml(ev.message)}${clientStr}</span>
++      </div>
++    `;
++  });
++
++  container.innerHTML = html;
++  if (!__isLogPaused) {
++    container.scrollTop = container.scrollHeight;
++  }
++}
++
++async function loadStatus() {
++  try {
++    const data = await apiRequest("GET", "/status");
++    __status = data.result || data;
++
++    // Check OCR availability note
++    const ocrNote = document.getElementById("ocr-status-note");
++    if (ocrNote) {
++      if (__status.ocr_available === false) {
++        ocrNote.classList.remove("hidden");
++      } else {
++        ocrNote.classList.add("hidden");
++      }
++    }
++
++    renderPendingRequests(__status.pending_requests);
++    renderTokensTable(__status.tokens);
++
++    if (__status.audit_events && __status.audit_events.length > 0) {
++      __auditBuffer = [...__status.audit_events];
++      renderAuditLog();
++    }
++  } catch (err) {
++    console.error("Failed to load admin status:", err);
++  }
++}
++
++function setupWebSocket() {
++  const wsIndicator = document.getElementById("ws-indicator");
++  const prefix = getApiPrefix();
++  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
++  const wsUrl = `${proto}//${window.location.host}${prefix}/ws`;
++
++  try {
++    __ws = new WebSocket(wsUrl);
++
++    __ws.onopen = () => {
++      if (wsIndicator) {
++        wsIndicator.textContent = "● LIVE WS";
++        wsIndicator.className = "ws-badge ws-online";
++      }
++    };
++
++    __ws.onmessage = (event) => {
++      try {
++        const msg = JSON.parse(event.data);
++        if (msg.type === "snapshot" && msg.data) {
++          __status = msg.data;
++          renderPendingRequests(__status.pending_requests);
++          renderTokensTable(__status.tokens);
++          if (__status.audit_events) {
++            __auditBuffer = [...__status.audit_events];
++            renderAuditLog();
++          }
++        } else if (msg.type === "audit" && msg.data) {
++          __auditBuffer.push(msg.data);
++          if (__auditBuffer.length > 500) {
++            __auditBuffer.shift();
++          }
++          renderAuditLog();
++          // Periodically reload tokens if an auth/session event happened
++          const cat = (msg.data.category || "").toUpperCase();
++          if (cat.includes("AUTH") || cat.includes("TOKEN") || cat.includes("REVOKE") || cat.includes("APPROVED")) {
++            loadStatus();
++          }
++        }
++      } catch (err) {
++        console.error("WS message parse error:", err);
++      }
++    };
++
++    __ws.onclose = () => {
++      if (wsIndicator) {
++        wsIndicator.textContent = "○ WS RECONNECTING...";
++        wsIndicator.className = "ws-badge ws-offline";
++      }
++      setTimeout(setupWebSocket, 3000);
++    };
++
++    __ws.onerror = () => {
++      if (__ws) __ws.close();
++    };
++  } catch (err) {
++    console.error("WS connection error:", err);
++    if (wsIndicator) {
++      wsIndicator.textContent = "○ WS OFFLINE";
++      wsIndicator.className = "ws-badge ws-offline";
++    }
++  }
++}
++
++function startCodeCountdown(ttlSec) {
++  if (__codeTimerInterval) clearInterval(__codeTimerInterval);
++
++  let remaining = ttlSec;
++  const timerEl = document.getElementById("oauth-code-timer");
++
++  const updateDisplay = () => {
++    if (!timerEl) return;
++    if (remaining <= 0) {
++      timerEl.textContent = "Code expired";
++      clearInterval(__codeTimerInterval);
++      return;
++    }
++    const mins = Math.floor(remaining / 60);
++    const secs = remaining % 60;
++    timerEl.textContent = `Expires in ${mins}m ${secs < 10 ? "0" : ""}${secs}s`;
++    remaining -= 1;
++  };
++
++  updateDisplay();
++  __codeTimerInterval = setInterval(updateDisplay, 1000);
++}
++
++function initEventBindings() {
++  // 1. llms.txt copy
++  const llmsInput = document.getElementById("llms-url-input");
++  const btnCopyLlms = document.getElementById("btn-copy-llms");
++  const linkOpenLlms = document.getElementById("link-open-llms");
++
++  const fullLlmsUrl = `${window.location.origin}/extras/mcp/llms.txt`;
++  if (llmsInput) llmsInput.value = fullLlmsUrl;
++  if (linkOpenLlms) linkOpenLlms.href = fullLlmsUrl;
++
++  if (btnCopyLlms) {
++    btnCopyLlms.addEventListener("click", async () => {
++      try {
++        await navigator.clipboard.writeText(fullLlmsUrl);
++        btnCopyLlms.textContent = "Copied!";
++        setTimeout(() => {
++          btnCopyLlms.textContent = "Copy URL";
++        }, 1500);
++      } catch {
++        if (llmsInput) {
++          llmsInput.select();
++          document.execCommand("copy");
++        }
++      }
++    });
++  }
++
++  // 2. Capability Matrix Checkboxes
++  const checkboxes = document.querySelectorAll('input[name="scopes"]');
++  checkboxes.forEach((cb) => {
++    cb.addEventListener("change", (e) => {
++      updateMatrixCoupledRules(e.target.value, e.target.checked);
++      updateMatrixState();
++    });
++  });
++
++  const btnSelectAll = document.getElementById("btn-select-all");
++  if (btnSelectAll) {
++    btnSelectAll.addEventListener("click", () => {
++      checkboxes.forEach((cb) => {
++        cb.checked = true;
++      });
++      updateMatrixState();
++    });
++  }
++
++  const btnUnselectAll = document.getElementById("btn-unselect-all");
++  if (btnUnselectAll) {
++    btnUnselectAll.addEventListener("click", () => {
++      checkboxes.forEach((cb) => {
++        cb.checked = false;
++      });
++      updateMatrixState();
++    });
++  }
++
++  const btnPresetRo = document.getElementById("btn-preset-ro");
++  if (btnPresetRo) {
++    btnPresetRo.addEventListener("click", () => {
++      checkboxes.forEach((cb) => {
++        cb.checked = ["vision", "ocr", "system"].includes(cb.value);
++      });
++      updateMatrixState();
++    });
++  }
++
++  // 3. Touch Info Popover Modal
++  const btnTouchInfo = document.getElementById("btn-touch-info");
++  const modalTouchInfo = document.getElementById("modal-touch-info");
++  const btnCloseTouchInfo = document.getElementById("btn-close-touch-info");
++
++  if (btnTouchInfo && modalTouchInfo) {
++    btnTouchInfo.addEventListener("click", (e) => {
++      e.preventDefault();
++      e.stopPropagation();
++      modalTouchInfo.classList.remove("hidden");
++    });
++  }
++  if (btnCloseTouchInfo && modalTouchInfo) {
++    btnCloseTouchInfo.addEventListener("click", () => {
++      modalTouchInfo.classList.add("hidden");
++    });
++  }
++
++  // 4. One-Time OAuth Code Generation
++  const btnGenCode = document.getElementById("btn-gen-code");
++  const codeDisplay = document.getElementById("oauth-code-display");
++  const codeValue = document.getElementById("oauth-code-value");
++  const btnCopyCode = document.getElementById("btn-copy-code");
++  const linkApprovePortal = document.getElementById("link-approve-portal");
++
++  if (btnGenCode) {
++    btnGenCode.addEventListener("click", async () => {
++      const scopes = getSelectedScopes();
++      const ttlSelect = document.getElementById("code-ttl");
++      const labelInput = document.getElementById("code-label");
++      const ttlSec = ttlSelect ? parseInt(ttlSelect.value, 10) : 86400;
++      const label = labelInput ? labelInput.value.trim() : "";
++
++      btnGenCode.disabled = true;
++      try {
++        const resp = await apiRequest("POST", "/codes/generate", {
++          scopes,
++          ttl_sec: ttlSec,
++          label
++        });
++        const res = resp.result || resp;
++        const code = res.code;
++
++        if (codeValue) codeValue.textContent = code;
++        if (codeDisplay) codeDisplay.classList.remove("hidden");
++        if (linkApprovePortal) {
++          linkApprovePortal.href = `/extras/mcp/approve?approval_code=${encodeURIComponent(code)}`;
++        }
++
++        startCodeCountdown(ttlSec);
++        loadStatus();
++      } catch (err) {
++        alert(`Failed to generate OAuth code: ${err.message}`);
++      } finally {
++        btnGenCode.disabled = false;
++      }
++    });
++  }
++
++  if (btnCopyCode) {
++    btnCopyCode.addEventListener("click", async () => {
++      const code = codeValue ? codeValue.textContent : "";
++      if (!code) return;
++      try {
++        await navigator.clipboard.writeText(code);
++        btnCopyCode.textContent = "Copied!";
++        setTimeout(() => {
++          btnCopyCode.textContent = "Copy Code";
++        }, 1500);
++      } catch {
++        alert(`Code: ${code}`);
++      }
++    });
++  }
++
++  // 5. Bearer Auth Drawer Toggle & Generator
++  const btnToggleBearer = document.getElementById("btn-toggle-bearer");
++  const bearerDrawer = document.getElementById("bearer-drawer-content");
++  const btnGenBearer = document.getElementById("btn-gen-bearer");
++  const modalBearer = document.getElementById("modal-bearer");
++  const bearerTokenVal = document.getElementById("bearer-token-val");
++  const bearerJsonConfig = document.getElementById("bearer-json-config");
++  const btnCopyBearer = document.getElementById("btn-copy-bearer");
++  const btnCopyBearerJson = document.getElementById("btn-copy-bearer-json");
++  const btnModalCloseBearer = document.getElementById("btn-modal-close-bearer");
++  const btnModalRevokeBearer = document.getElementById("btn-modal-revoke-bearer");
++
++  if (btnToggleBearer && bearerDrawer) {
++    btnToggleBearer.addEventListener("click", () => {
++      const isHidden = bearerDrawer.classList.contains("hidden");
++      if (isHidden) {
++        bearerDrawer.classList.remove("hidden");
++        btnToggleBearer.textContent = "Hide Bearer Token Generator ↑";
++      } else {
++        bearerDrawer.classList.add("hidden");
++        btnToggleBearer.textContent = "Show Bearer Token Generator ↓";
++      }
++    });
++  }
++
++  if (btnGenBearer) {
++    btnGenBearer.addEventListener("click", async () => {
++      const labelInput = document.getElementById("bearer-label");
++      const ttlSelect = document.getElementById("bearer-ttl");
++      const label = labelInput ? labelInput.value.trim() : "";
++
++      if (!label) {
++        alert("Client Label is required (1-64 characters).");
++        if (labelInput) labelInput.focus();
++        return;
++      }
++
++      const scopes = getSelectedScopes();
++      const ttlSec = ttlSelect ? parseInt(ttlSelect.value, 10) : 86400;
++
++      btnGenBearer.disabled = true;
++      try {
++        const resp = await apiRequest("POST", "/tokens/bearer", {
++          label,
++          scopes,
++          ttl_sec: ttlSec
++        });
++        const res = resp.result || resp;
++        const rawToken = res.token;
++
++        __lastCreatedTokenId = res.token_id || rawToken.slice(0, 12);
++
++        if (bearerTokenVal) {
++          bearerTokenVal.textContent = `Authorization: Bearer ${rawToken}`;
++        }
++
++        const jsonSnippet = {
++          mcpServers: {
++            pikvm: {
++              command: "npx",
++              args: ["-y", "mcp-remote", `${window.location.origin}/mcp`],
++              headers: {
++                Authorization: `Bearer ${rawToken}`
++              }
++            }
++          }
++        };
++
++        if (bearerJsonConfig) {
++          bearerJsonConfig.textContent = JSON.stringify(jsonSnippet, null, 2);
++        }
++
++        if (modalBearer) modalBearer.classList.remove("hidden");
++        loadStatus();
++      } catch (err) {
++        alert(`Failed to generate Bearer token: ${err.message}`);
++      } finally {
++        btnGenBearer.disabled = false;
++      }
++    });
++  }
++
++  if (btnCopyBearer) {
++    btnCopyBearer.addEventListener("click", async () => {
++      const text = bearerTokenVal ? bearerTokenVal.textContent : "";
++      if (!text) return;
++      try {
++        await navigator.clipboard.writeText(text);
++        btnCopyBearer.textContent = "Copied!";
++        setTimeout(() => {
++          btnCopyBearer.textContent = "Copy Header";
++        }, 1500);
++      } catch {
++        alert(text);
++      }
++    });
++  }
++
++  if (btnCopyBearerJson) {
++    btnCopyBearerJson.addEventListener("click", async () => {
++      const text = bearerJsonConfig ? bearerJsonConfig.textContent : "";
++      if (!text) return;
++      try {
++        await navigator.clipboard.writeText(text);
++        btnCopyBearerJson.textContent = "Copied!";
++        setTimeout(() => {
++          btnCopyBearerJson.textContent = "Copy JSON";
++        }, 1500);
++      } catch {
++        alert(text);
++      }
++    });
++  }
++
++  if (btnModalCloseBearer && modalBearer) {
++    btnModalCloseBearer.addEventListener("click", () => {
++      modalBearer.classList.add("hidden");
++    });
++  }
++
++  if (btnModalRevokeBearer && modalBearer) {
++    btnModalRevokeBearer.addEventListener("click", async () => {
++      if (__lastCreatedTokenId) {
++        try {
++          await apiRequest("POST", `/tokens/${__lastCreatedTokenId}/revoke`, { force_hid_reset: true });
++        } catch {
++          // Best effort
++        }
++      }
++      modalBearer.classList.add("hidden");
++      loadStatus();
++    });
++  }
++
++  // 6. Emergency Revoke All Modal
++  const btnRevokeAll = document.getElementById("btn-revoke-all");
++  const modalRevokeAll = document.getElementById("modal-revoke-all");
++  const btnConfirmRevokeAll = document.getElementById("btn-confirm-revoke-all");
++  const btnCancelRevokeAll = document.getElementById("btn-cancel-revoke-all");
++
++  if (btnRevokeAll && modalRevokeAll) {
++    btnRevokeAll.addEventListener("click", () => {
++      modalRevokeAll.classList.remove("hidden");
++    });
++  }
++  if (btnCancelRevokeAll && modalRevokeAll) {
++    btnCancelRevokeAll.addEventListener("click", () => {
++      modalRevokeAll.classList.add("hidden");
++    });
++  }
++  if (btnConfirmRevokeAll && modalRevokeAll) {
++    btnConfirmRevokeAll.addEventListener("click", async () => {
++      try {
++        await apiRequest("POST", "/tokens/revoke_all", { confirmed: true });
++        modalRevokeAll.classList.add("hidden");
++        loadStatus();
++      } catch (err) {
++        alert(`Emergency revoke failed: ${err.message}`);
++      }
++    });
++  }
++
++  // 7. Audit Log Filters and Controls
++  const pills = [
++    { id: "pill-all", filter: "all" },
++    { id: "pill-failures", filter: "failures" },
++    { id: "pill-auth", filter: "auth" },
++    { id: "pill-scope", filter: "scope" },
++    { id: "pill-kvmd", filter: "kvmd" }
++  ];
++
++  pills.forEach((p) => {
++    const el = document.getElementById(p.id);
++    if (el) {
++      el.addEventListener("click", () => {
++        pills.forEach((o) => {
++          const oEl = document.getElementById(o.id);
++          if (oEl) oEl.classList.remove("pill-active");
++        });
++        el.classList.add("pill-active");
++        __activeFilter = p.filter;
++        renderAuditLog();
++      });
++    }
++  });
++
++  const btnPauseLog = document.getElementById("btn-pause-log");
++  if (btnPauseLog) {
++    btnPauseLog.addEventListener("click", () => {
++      __isLogPaused = !__isLogPaused;
++      btnPauseLog.textContent = __isLogPaused ? "Resume" : "Pause";
++      btnPauseLog.className = __isLogPaused ? "btn btn-warning btn-small" : "btn btn-secondary btn-small";
++    });
++  }
++
++  const btnExportLog = document.getElementById("btn-export-log");
++  if (btnExportLog) {
++    btnExportLog.addEventListener("click", () => {
++      const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(__auditBuffer, null, 2));
++      const downloadAnchor = document.createElement("a");
++      downloadAnchor.setAttribute("href", dataStr);
++      downloadAnchor.setAttribute("download", `pikvm-mcp-audit-${new Date().toISOString().slice(0, 10)}.json`);
++      document.body.appendChild(downloadAnchor);
++      downloadAnchor.click();
++      downloadAnchor.remove();
++    });
++  }
++
++  const btnClearLog = document.getElementById("btn-clear-log");
++  if (btnClearLog) {
++    btnClearLog.addEventListener("click", async () => {
++      try {
++        await apiRequest("POST", "/audit/clear", {});
++        __auditBuffer = [];
++        renderAuditLog();
++      } catch (err) {
++        alert(`Clear log failed: ${err.message}`);
++      }
++    });
++  }
++}
++
++document.addEventListener("DOMContentLoaded", () => {
++  initEventBindings();
++  updateMatrixState();
++  loadStatus();
++  setupWebSocket();
++});
+diff --git a/web/extras/mcp/admin/mcp.svg b/web/extras/mcp/admin/mcp.svg
+new file mode 100644
+index 0000000..fa6213f
+--- /dev/null
++++ b/web/extras/mcp/admin/mcp.svg
+@@ -0,0 +1,10 @@
++<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48">
++  <rect x="4" y="4" width="40" height="40" rx="8" fill="#1b242f" stroke="#3b82f6" stroke-width="2"/>
++  <rect x="12" y="12" width="24" height="24" rx="4" fill="#0f172a" stroke="#60a5fa" stroke-width="1.5"/>
++  <circle cx="24" cy="24" r="5" fill="#38bdf8"/>
++  <path d="M24 12 v4 M24 32 v4 M12 24 h4 M32 24 h4" stroke="#60a5fa" stroke-width="2" stroke-linecap="round"/>
++  <circle cx="24" cy="18" r="1.5" fill="#93c5fd"/>
++  <circle cx="24" cy="30" r="1.5" fill="#93c5fd"/>
++  <circle cx="18" cy="24" r="1.5" fill="#93c5fd"/>
++  <circle cx="30" cy="24" r="1.5" fill="#93c5fd"/>
++</svg>

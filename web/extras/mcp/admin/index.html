@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PiKVM MCP Admin Console</title>
+  <link rel="stylesheet" href="../../../share/css/vars.css">
+  <link rel="stylesheet" href="../../../share/css/main.css">
+  <link rel="stylesheet" href="../../../share/css/start.css">
+  <link rel="stylesheet" href="../../../share/css/window.css">
+  <link rel="stylesheet" href="../../../share/css/modal.css">
+  <link rel="stylesheet" href="../../../share/css/user.css">
+  <link rel="stylesheet" href="./mcp.css">
+  <script type="module" src="./mcp.js"></script>
+</head>
+<body class="mcp-admin-body">
+  <main class="admin-container">
+    <header class="admin-header">
+      <div class="header-top">
+        <a href="../../" id="link-back-index" class="header-back">&larr; [ PiKVM Index ]</a>
+        <span id="ws-indicator" class="ws-badge ws-offline">&#9675; WS CONNECTING...</span>
+      </div>
+      <div class="header-brand">
+        <img src="./mcp.svg" class="header-logo" alt="PiKVM MCP Logo">
+        <div>
+          <h1 class="header-title">PiKVM MCP Admin Console</h1>
+          <p class="header-subtitle">Hardware Capability Matrix, AI Agent Onboarding, and Real-Time Telemetry</p>
+        </div>
+      </div>
+    </header>
+
+    <!-- Section 1 - Agent Onboarding (llms.txt Hero Box) -->
+    <section id="section-onboarding" class="admin-card hero-card">
+      <h2 class="card-title">Agent Onboarding &amp; Documentation</h2>
+      <p class="card-desc">Point your AI agent at llms.txt - it contains everything required to authenticate and use your selected capabilities.</p>
+      <div class="url-copy-box">
+        <input type="text" id="llms-url-input" class="text-input url-input" readonly value="/extras/mcp/llms.txt">
+        <button type="button" id="btn-copy-llms" class="btn btn-primary">Copy URL</button>
+        <a href="/extras/mcp/llms.txt" id="link-open-llms" target="_blank" class="btn btn-secondary">Open llms.txt &rarr;</a>
+      </div>
+    </section>
+
+    <!-- Section 2 - Pending Agent Requests (Dynamic) -->
+    <section id="section-pending" class="admin-card hidden">
+      <div class="card-title-row">
+        <h2 class="card-title">Pending Agent Access Requests</h2>
+        <span class="badge badge-recommended">ACTION REQUIRED</span>
+      </div>
+      <p class="card-desc">Agents waiting for interactive administrator permission.</p>
+      <div id="pending-requests-list" class="table-responsive">
+        <!-- Rendered via JS -->
+      </div>
+    </section>
+
+    <!-- Section 3 - Granular Capability Matrix (12 Checkboxes, All Checked by Default) -->
+    <section id="section-matrix" class="admin-card">
+      <div class="card-title-row">
+        <h2 class="card-title">Hardware Capability Matrix</h2>
+        <span class="badge badge-scope">12 / 12 SELECTED</span>
+      </div>
+      <p class="card-desc">Select the hardware sub-systems to expose to the agent. Unselected capabilities are blocked at the socket gateway.</p>
+      <div class="matrix-controls">
+        <button type="button" id="btn-select-all" class="btn btn-secondary btn-small">Select All</button>
+        <button type="button" id="btn-unselect-all" class="btn btn-secondary btn-small">Unselect All</button>
+        <button type="button" id="btn-preset-ro" class="btn btn-secondary btn-small">Read-Only Preset</button>
+      </div>
+      <div id="scopes-grid" class="scopes-grid">
+        <!-- Scope 1: Vision -->
+        <label class="scope-card" for="scope-vision">
+          <input type="checkbox" id="scope-vision" name="scopes" value="vision" class="scope-checkbox" checked>
+          <div class="scope-info">
+            <div class="scope-title-line">
+              <span class="scope-title">Video Stream &amp; Screenshots</span>
+            </div>
+            <div class="scope-desc">Access live video stream and capture frame buffer snapshots.</div>
+          </div>
+        </label>
+
+        <!-- Scope 2: Screen OCR -->
+        <label class="scope-card" for="scope-ocr">
+          <input type="checkbox" id="scope-ocr" name="scopes" value="ocr" class="scope-checkbox" checked>
+          <div class="scope-info">
+            <div class="scope-title-line">
+              <span class="scope-title">Screen OCR</span>
+              <span id="ocr-status-note" class="badge badge-scope hidden">STREAMER OFFLINE</span>
+            </div>
+            <div class="scope-desc">Extract text and bounding boxes from current screen video frames.</div>
+          </div>
+        </label>
+
+        <!-- Scope 3: Mouse Control -->
+        <label class="scope-card" for="scope-mouse">
+          <input type="checkbox" id="scope-mouse" name="scopes" value="mouse" class="scope-checkbox" checked>
+          <div class="scope-info">
+            <div class="scope-title-line">
+              <span class="scope-title">Mouse Control</span>
+            </div>
+            <div class="scope-desc">Send mouse movements, clicks, wheel scrolls, and positioning.</div>
+          </div>
+        </label>
+
+        <!-- Scope 4: Keyboard Input -->
+        <label class="scope-card" for="scope-keyboard">
+          <input type="checkbox" id="scope-keyboard" name="scopes" value="keyboard" class="scope-checkbox" checked>
+          <div class="scope-info">
+            <div class="scope-title-line">
+              <span class="scope-title">Keyboard Input</span>
+            </div>
+            <div class="scope-desc">Send single keystrokes, key combinations, and text typing sequences.</div>
+          </div>
+        </label>
+
+        <!-- Scope 5: Touch Input -->
+        <label class="scope-card" for="scope-touch">
+          <input type="checkbox" id="scope-touch" name="scopes" value="touch" class="scope-checkbox" checked>
+          <div class="scope-info">
+            <div class="scope-title-line">
+              <span class="scope-title">Touch Input</span>
+              <span id="btn-touch-info" class="popover-icon" title="View details on USB Absolute Pointer synthesis">?</span>
+            </div>
+            <div class="scope-desc">Emulate single and multi-touch gestures and coordinate events.</div>
+          </div>
+        </label>
+
+        <!-- Scope 6: Power & Reset (ATX) -->
+        <label class="scope-card" for="scope-atx">
+          <input type="checkbox" id="scope-atx" name="scopes" value="atx" class="scope-checkbox" checked>
+          <div class="scope-info">
+            <div class="scope-title-line">
+              <span class="scope-title">Power &amp; Reset (ATX)</span>
+            </div>
+            <div class="scope-desc">Control ATX power button, reset button, and read hardware state.</div>
+          </div>
+        </label>
+
+        <!-- Scope 7: Virtual Media (Read-Only) -->
+        <label class="scope-card" for="scope-msd_ro">
+          <input type="checkbox" id="scope-msd_ro" name="scopes" value="msd_ro" class="scope-checkbox" checked>
+          <div class="scope-info">
+            <div class="scope-title-line">
+              <span class="scope-title">Virtual Media (Read-Only)</span>
+            </div>
+            <div class="scope-desc">Mount and view status of read-only virtual CD-ROM/flash drives.</div>
+          </div>
+        </label>
+
+        <!-- Scope 8: Virtual Media (Read-Write / Download) -->
+        <label class="scope-card" for="scope-msd_rwd">
+          <input type="checkbox" id="scope-msd_rwd" name="scopes" value="msd_rwd" class="scope-checkbox" checked>
+          <div class="scope-info">
+            <div class="scope-title-line">
+              <span class="scope-title">Virtual Media (Read-Write / Download)</span>
+            </div>
+            <div class="scope-desc">Mount read-write virtual flash drives and download disk images.</div>
+          </div>
+        </label>
+
+        <!-- Scope 9: GPIO Channels -->
+        <label class="scope-card" for="scope-gpio">
+          <input type="checkbox" id="scope-gpio" name="scopes" value="gpio" class="scope-checkbox" checked>
+          <div class="scope-info">
+            <div class="scope-title-line">
+              <span class="scope-title">GPIO Channels</span>
+            </div>
+            <div class="scope-desc">Inspect and trigger configured GPIO pins and relays.</div>
+          </div>
+        </label>
+
+        <!-- Scope 10: HDMI / USB Switches -->
+        <label class="scope-card" for="scope-switch">
+          <input type="checkbox" id="scope-switch" name="scopes" value="switch" class="scope-checkbox" checked>
+          <div class="scope-info">
+            <div class="scope-title-line">
+              <span class="scope-title">HDMI / USB Switches</span>
+            </div>
+            <div class="scope-desc">Select active HDMI video inputs and USB matrix routes.</div>
+          </div>
+        </label>
+
+        <!-- Scope 11: HID Configuration -->
+        <label class="scope-card" for="scope-hid_config">
+          <input type="checkbox" id="scope-hid_config" name="scopes" value="hid_config" class="scope-checkbox" checked>
+          <div class="scope-info">
+            <div class="scope-title-line">
+              <span class="scope-title">HID Configuration</span>
+            </div>
+            <div class="scope-desc">Read and modify keyboard/mouse HID emulation settings and layouts.</div>
+          </div>
+        </label>
+
+        <!-- Scope 12: PiKVM System Health -->
+        <label class="scope-card" for="scope-system">
+          <input type="checkbox" id="scope-system" name="scopes" value="system" class="scope-checkbox" checked>
+          <div class="scope-info">
+            <div class="scope-title-line">
+              <span class="scope-title">PiKVM System Health</span>
+            </div>
+            <div class="scope-desc">Inspect system health, temperature, uptime, and daemon status.</div>
+          </div>
+        </label>
+      </div>
+    </section>
+
+    <!-- Section 4 - Bidirectional OAuth / One-Time Approval Code (Recommended) -->
+    <section id="section-oauth" class="admin-card highlight-card">
+      <div class="card-title-row">
+        <h2 class="card-title">One-Time OAuth Approval Code</h2>
+        <span class="badge badge-recommended">RECOMMENDED</span>
+      </div>
+      <p class="card-desc">Generate a single-use 12-character authorization code for agent handshake at the approval portal.</p>
+      <div class="form-row">
+        <label for="code-ttl">Session TTL:</label>
+        <select id="code-ttl" class="select-input">
+          <option value="3600">1 hour</option>
+          <option value="28800">8 hours</option>
+          <option value="86400" selected>24 hours (default)</option>
+          <option value="604800">7 days</option>
+        </select>
+        <label for="code-label">Agent Label (optional):</label>
+        <input type="text" id="code-label" class="text-input" placeholder="e.g. Claude Code Desktop" maxlength="64">
+        <button type="button" id="btn-gen-code" class="btn btn-primary">Generate OAuth Code</button>
+      </div>
+
+      <div id="oauth-code-display" class="code-output-card hidden">
+        <div>
+          <div class="card-desc">Present this code at the approval portal:</div>
+          <span id="oauth-code-value" class="code-value text-mono"></span>
+          <div id="oauth-code-timer" class="code-timer"></div>
+        </div>
+        <div class="code-actions">
+          <button type="button" id="btn-copy-code" class="btn btn-secondary">Copy Code</button>
+          <a href="/extras/mcp/approve" id="link-approve-portal" class="btn btn-secondary" target="_blank">Open Approval Portal &rarr;</a>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 5 - Bearer Auth (Not Recommended - Collapsed Warning Drawer) -->
+    <section id="section-bearer" class="admin-card danger-outline">
+      <div class="warning-banner">
+        <div>
+          <span class="badge badge-danger">NOT RECOMMENDED</span>
+          <p class="warning-text">WARNING: Static Bearer tokens bypass interactive user consent and persist until expiration. Use OAuth approval codes whenever possible.</p>
+        </div>
+        <button type="button" id="btn-toggle-bearer" class="btn btn-warning btn-small">Show Bearer Token Generator &darr;</button>
+      </div>
+
+      <div id="bearer-drawer-content" class="hidden">
+        <h3 class="card-title">Static Bearer Token Generator</h3>
+        <p class="card-desc">Creates a persistent Bearer personal access token for automated CI/CD environments.</p>
+        <div class="form-row">
+          <label for="bearer-label">Client Label (required):</label>
+          <input type="text" id="bearer-label" class="text-input" placeholder="e.g. CI-Runner-01" maxlength="64">
+          <label for="bearer-ttl">Token Validity:</label>
+          <select id="bearer-ttl" class="select-input">
+            <option value="86400" selected>24 hours</option>
+            <option value="604800">7 days</option>
+            <option value="2592000">30 days</option>
+            <option value="0">Permanent (No expiry)</option>
+          </select>
+          <button type="button" id="btn-gen-bearer" class="btn btn-danger">Generate Bearer Token...</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 6 - Connected Clients & Active Tokens (Real-Time via WS) -->
+    <section id="section-clients" class="admin-card">
+      <div class="card-title-row">
+        <h2 class="card-title">Connected Clients &amp; Active Tokens</h2>
+        <button type="button" id="btn-revoke-all" class="btn btn-danger btn-small">Emergency Revoke All</button>
+      </div>
+      <p class="card-desc">Real-time status of all active OAuth sessions and static Bearer tokens.</p>
+      <div class="table-responsive">
+        <table id="table-tokens" class="data-table">
+          <thead>
+            <tr>
+              <th>Client / Label</th>
+              <th>Kind</th>
+              <th>Status</th>
+              <th>Scopes</th>
+              <th>Activity</th>
+              <th>Last Seen</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="tokens-tbody">
+            <tr id="tokens-empty">
+              <td colspan="7" class="text-center text-muted">No active tokens or connected agents.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Section 7 - Live Failure & Security Audit Log -->
+    <section id="section-audit" class="admin-card">
+      <div class="card-title-row">
+        <h2 class="card-title">Live Failure &amp; Security Audit Log</h2>
+        <div>
+          <button type="button" id="btn-pause-log" class="btn btn-secondary btn-small">Pause</button>
+          <button type="button" id="btn-export-log" class="btn btn-secondary btn-small">Export JSON</button>
+          <button type="button" id="btn-clear-log" class="btn btn-secondary btn-small">Clear</button>
+        </div>
+      </div>
+      <div class="filter-row">
+        <div class="pill-group">
+          <button type="button" id="pill-all" class="pill pill-active">All</button>
+          <button type="button" id="pill-failures" class="pill">Failures Only</button>
+          <button type="button" id="pill-auth" class="pill">Auth Rejections</button>
+          <button type="button" id="pill-scope" class="pill">Scope Denials</button>
+          <button type="button" id="pill-kvmd" class="pill">KVMD Errors</button>
+        </div>
+      </div>
+      <div id="log-entries" class="log-entries-box">
+        <!-- Rendered via JS -->
+      </div>
+    </section>
+  </main>
+
+  <!-- Bearer Token Modal -->
+  <div id="modal-bearer" class="modal-backdrop hidden">
+    <div class="modal-dialog">
+      <h3 class="modal-header">Static Bearer Token Generated</h3>
+      <div class="modal-warning">
+        WARNING: This token is displayed only ONCE and cannot be recovered later. Store it securely.
+      </div>
+      <label>HTTP Authorization Header:</label>
+      <code id="bearer-token-val" class="code-block text-mono"></code>
+      <div class="modal-actions">
+        <button type="button" id="btn-copy-bearer" class="btn btn-primary">Copy Header</button>
+      </div>
+      <label>MCP Servers Client Config (claude_desktop_config.json):</label>
+      <pre id="bearer-json-config" class="json-block text-mono"></pre>
+      <div class="modal-actions">
+        <button type="button" id="btn-copy-bearer-json" class="btn btn-secondary">Copy JSON</button>
+        <button type="button" id="btn-modal-revoke-bearer" class="btn btn-danger">Revoke Immediately</button>
+        <button type="button" id="btn-modal-close-bearer" class="btn btn-secondary">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Emergency Revoke All Modal -->
+  <div id="modal-revoke-all" class="modal-backdrop hidden">
+    <div class="modal-dialog">
+      <h3 class="modal-header">Emergency Revoke All Tokens</h3>
+      <div class="modal-warning">
+        Are you sure you want to revoke ALL active agent tokens? This will immediately terminate all client connections and reset HID mouse/keyboard failsafe.
+      </div>
+      <div class="modal-actions">
+        <button type="button" id="btn-confirm-revoke-all" class="btn btn-danger">Confirm Emergency Revoke</button>
+        <button type="button" id="btn-cancel-revoke-all" class="btn btn-secondary">Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Touch Info Popover Modal -->
+  <div id="modal-touch-info" class="modal-backdrop hidden">
+    <div class="modal-dialog">
+      <h3 class="modal-header">Touch Input Information</h3>
+      <p class="card-desc">
+        PiKVM USB Absolute Pointer synthesis translates high-level multi-touch coordinate gestures (tap, swipe, long press) into native absolute HID mouse/tablet reports accepted by all modern operating systems.
+      </p>
+      <div class="modal-actions">
+        <button type="button" id="btn-close-touch-info" class="btn btn-secondary">Close</button>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

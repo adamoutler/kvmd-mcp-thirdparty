@@ -1,0 +1,4 @@
+uv run ruff check kvmd_mcp tests
+All checks passed!
+uv run mypy --strict kvmd_mcp
+Success: no issues found in 6 source files

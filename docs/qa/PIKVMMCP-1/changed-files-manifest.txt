@@ -1,0 +1,53 @@
+=== SHA256 CHECKSUMS ===
+94f47eba3cdb7ad18b221883ba8c01076edbe663d753fe163d6702ad1dc20a83  .gitignore
+931f8a0917ed05cbf21469c5d5affa29be095ac5d1c98acaf785be621825fba3  GEMINI.md
+f88f49f4f2cf193c9102677f813c6e33dd0ebb30dad64e42537ddaf63dae9fd0  Makefile
+d9d9a28ec414b77c459f17ec8a5d208e3e7cc491d4fcd60883b05bf7e5bb2fa1  docs/ARCHITECTURE.md
+e0b766574d04d46660b9b38a4077c748f9b92c62437017909d55d2fa77b5cf98  kvmd_mcp/__init__.py
+6dd8ab2e55d2864ff2d8e6ec346cbda6dbb9a60dce4454f6d1a48236e7b101da  kvmd_mcp/audit.py
+3433fa5e605fa431e41f54394fe0469c258f2213705c6e2db757d2986403d953  kvmd_mcp/config.py
+e44931d353a89018feff2c41266b511c496cda663ed8d91ff299285c00e0ae28  kvmd_mcp/errors.py
+bbd5e150e23d8274cc612dc9868cf3ea7915e048042caa43c94c6e5168ded875  kvmd_mcp/logging.py
+8bf28277aa3676eb2baa39a174b4a267ac4a5fa211996d759192321fdc4d2699  kvmd_mcp/scopes.py
+1e849f19bfd72fa5fb64b6c769e570165af2493ae767057a116617c879c2790c  pyproject.toml
+843ac26c38a41abae578250bc0f9419194b320a0f67327d941037a4268f6cfe7  setup.py
+7c249e50b1ce7e2c6bb5f30948203c4bd8217812d09306096bd9b99416518d8b  tests/__init__.py
+82ba74aae2c4cbd7730d3efd402330390039b2f42b86708e9ced51cfd6fe8ca1  tests/fixtures/pikvm_share_stub/css/main.css
+a8020efec55cfa6e145b70cd7796ed6c1d6bff3899c3e6ffe4fbf3fa226746f1  tests/fixtures/pikvm_share_stub/css/modal.css
+594506f23147d404684569ffbfaec78fb6542d458881b31fbb4b0ae46ac31b51  tests/fixtures/pikvm_share_stub/css/start.css
+0e22f5c1ffa3ecefad8c163ad93f6d5d055398d9503998ac599159059a5c25cc  tests/fixtures/pikvm_share_stub/css/user.css
+5c60e0141a5c9e0071884a344ab4eb2419db5bfc7d451421c25730aa7da962d7  tests/fixtures/pikvm_share_stub/css/vars.css
+153fd5fa9e1f42da5085e7851b6ed6a821653e5fa925f503b03379bba51e7f4d  tests/fixtures/pikvm_share_stub/css/window.css
+e9940c6d77664a88a2409aa99571539c3cf9a811048071b30e6fcd2b5123e1f7  tests/fixtures/pikvm_share_stub/js/tools.js
+c6c1859a4144863c1399d3d4ae14f04a5a6f7188ef03fca73dd5678a1840bfd2  tests/fixtures/pikvm_share_stub/js/vars.js
+82be4befb56a196a90b9a90a63d0da235d1a25b89950de7213f558c740feccb9  tests/fixtures/pikvm_share_stub/js/wm.js
+d0297adc05afb798937842c961a3fbd79760bc8306c6ce097078dba45c80a52b  tests/fixtures/pikvm_share_stub/svg/warning.svg
+a0b1ded0075c0e4d567c79b566492fccb499d0362f070033400ee6135c7d7f54  tests/test_foundation.py
+e4c7e70dd90ba0db2d6e0170150af72a8902e9d8d2ac71e4806b9c06256dc12b  uv.lock
+
+=== LINE COUNTS ===
+    51 .gitignore
+    48 GEMINI.md
+     8 Makefile
+   100 docs/ARCHITECTURE.md
+    58 kvmd_mcp/__init__.py
+   137 kvmd_mcp/audit.py
+    34 kvmd_mcp/config.py
+    70 kvmd_mcp/errors.py
+    87 kvmd_mcp/logging.py
+   146 kvmd_mcp/scopes.py
+    56 pyproject.toml
+     3 setup.py
+     1 tests/__init__.py
+   318 tests/fixtures/pikvm_share_stub/css/main.css
+    77 tests/fixtures/pikvm_share_stub/css/modal.css
+    43 tests/fixtures/pikvm_share_stub/css/start.css
+     1 tests/fixtures/pikvm_share_stub/css/user.css
+    98 tests/fixtures/pikvm_share_stub/css/vars.css
+   140 tests/fixtures/pikvm_share_stub/css/window.css
+   458 tests/fixtures/pikvm_share_stub/js/tools.js
+    31 tests/fixtures/pikvm_share_stub/js/vars.js
+   869 tests/fixtures/pikvm_share_stub/js/wm.js
+    36 tests/fixtures/pikvm_share_stub/svg/warning.svg
+   271 tests/test_foundation.py
+  1328 uv.lock

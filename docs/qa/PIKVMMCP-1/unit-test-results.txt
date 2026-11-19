@@ -1,0 +1,20 @@
+============================= test session starts ==============================
+platform linux -- Python 3.13.0, pytest-9.2.0, pluggy-1.7.0 -- /home/adamoutler/MeatloafBot/active-projects/kvmd-mcp-thirdparty/.venv/bin/python
+cachedir: .pytest_cache
+rootdir: /home/adamoutler/MeatloafBot/active-projects/kvmd-mcp-thirdparty
+configfile: pyproject.toml
+plugins: cov-7.1.0, asyncio-1.5.0, aiohttp-1.1.1
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collecting ... collected 9 items
+
+tests/test_foundation.py::test_positive_canonical_scopes_and_expansion PASSED [ 11%]
+tests/test_foundation.py::test_positive_architecture_and_gemini_docs PASSED [ 22%]
+tests/test_foundation.py::test_negative_invalid_scopes PASSED            [ 33%]
+tests/test_foundation.py::test_negative_log_injection_and_token_redaction PASSED [ 44%]
+tests/test_foundation.py::test_semantic_formatter PASSED                 [ 55%]
+tests/test_foundation.py::test_boundary_audit_bus_ring_buffer PASSED     [ 66%]
+tests/test_foundation.py::test_boundary_slow_subscriber_non_blocking PASSED [ 77%]
+tests/test_foundation.py::test_server_config_and_errors PASSED           [ 88%]
+tests/test_foundation.py::test_pikvm_share_fixture_stubs PASSED          [100%]
+
+============================== 9 passed in 0.09s ===============================

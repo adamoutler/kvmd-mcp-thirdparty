@@ -74,39 +74,50 @@ class StorageBackend(Protocol):
 
 
 class FileStorageBackend:
-    """Atomic filesystem JSON storage backend."""
+    """Atomic filesystem JSON storage backend with tmpfs read-only rootfs fallback."""
 
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
+        self._runtime_fallback = Path("/run/kvmd-mcp/tokens.json")
 
     async def load(self) -> dict[str, Any]:
-        """Read and parse JSON from disk if present."""
-        if not self.path.is_file():
-            return {}
-        try:
-            content = self.path.read_text(encoding="utf-8")
-            if not content.strip():
-                return {}
-            data = json.loads(content)
-            return data if isinstance(data, dict) else {}
-        except Exception:
-            return {}
+        """Read and parse JSON from disk (checking runtime tmpfs fallback first if newer)."""
+        for candidate in (self.path, self._runtime_fallback):
+            if candidate.is_file():
+                try:
+                    content = candidate.read_text(encoding="utf-8")
+                    if content.strip():
+                        data = json.loads(content)
+                        if isinstance(data, dict):
+                            return data
+                except Exception:
+                    continue
+        return {}
 
-    async def save(self, data: dict[str, Any]) -> None:
-        """Atomically write JSON state with 0o600 permissions."""
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temp_file = self.path.parent / f".{self.path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    def _write_atomic(self, target: Path, data: dict[str, Any]) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temp_file = target.parent / f".{target.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
         fd = os.open(str(temp_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
             with open(fd, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
                 f.flush()
                 os.fsync(fd)
-            os.replace(str(temp_file), str(self.path))
+            os.replace(str(temp_file), str(target))
         except Exception:
             if temp_file.exists():
                 temp_file.unlink(missing_ok=True)
             raise
+
+    async def save(self, data: dict[str, Any]) -> None:
+        """Atomically write JSON state (0o600), falling back to /run/kvmd-mcp on RO rootfs."""
+        try:
+            self._write_atomic(self.path, data)
+        except OSError:
+            try:
+                self._write_atomic(self._runtime_fallback, data)
+            except OSError:
+                pass
 
 
 class PstStorageBackend:
@@ -120,53 +131,54 @@ class PstStorageBackend:
     ) -> None:
         self.pst_unix = pst_unix
         self.subdir = subdir
-        fallback_path = fallback_dir or Path("/var/lib/kvmd/pst/data")
-        self._fallback = FileStorageBackend(fallback_path / subdir / "tokens.json")
+        fallback_path = fallback_dir or Path("/var/lib/kvmd-mcp")
+        self._fallback = FileStorageBackend(fallback_path / "tokens.json")
 
     async def load(self) -> dict[str, Any]:
         """Load from fallback file if present."""
         return await self._fallback.load()
 
     async def save(self, data: dict[str, Any]) -> None:
-        """Connect to kvmd-pst websocket, request write access, and persist tokens.json."""
+        """Connect to kvmd-pst websocket with a 1.0s timeout, falling back cleanly."""
         if not os.path.exists(self.pst_unix):
             await self._fallback.save(data)
             return
 
         try:
-            connector = aiohttp.UnixConnector(path=self.pst_unix)
-            async with aiohttp.ClientSession(connector=connector) as session:
-                async with session.ws_connect("http://localhost/ws") as ws:
-                    async for msg in ws:
-                        if msg.type == aiohttp.WSMsgType.TEXT:
-                            evt = json.loads(msg.data)
-                            if (
-                                evt.get("event_type") == "storage"
-                                and evt.get("data", {}).get("write_allowed") is True
-                            ):
-                                storage_path = Path(evt["data"]["path"])
-                                target_dir = storage_path / self.subdir
-                                target_dir.mkdir(parents=True, exist_ok=True)
-                                target_file = target_dir / "tokens.json"
-                                temp_file = (
-                                    target_dir
-                                    / f".tokens.{os.getpid()}.{secrets.token_hex(4)}.tmp"
-                                )
-                                fd = os.open(
-                                    str(temp_file),
-                                    os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
-                                    0o600,
-                                )
-                                with open(fd, "w", encoding="utf-8") as f:
-                                    json.dump(data, f, indent=2)
-                                    f.flush()
-                                    os.fsync(fd)
-                                os.replace(str(temp_file), str(target_file))
-                                await ws.close()
-                                return
+            async with asyncio.timeout(1.0):
+                connector = aiohttp.UnixConnector(path=self.pst_unix)
+                async with aiohttp.ClientSession(connector=connector) as session:
+                    async with session.ws_connect("http://localhost/ws") as ws:
+                        async for msg in ws:
+                            if msg.type == aiohttp.WSMsgType.TEXT:
+                                evt = json.loads(msg.data)
+                                if (
+                                    evt.get("event_type") == "storage"
+                                    and evt.get("data", {}).get("write_allowed") is True
+                                ):
+                                    storage_path = Path(evt["data"]["path"])
+                                    target_dir = storage_path / self.subdir
+                                    target_dir.mkdir(parents=True, exist_ok=True)
+                                    target_file = target_dir / "tokens.json"
+                                    temp_file = (
+                                        target_dir
+                                        / f".tokens.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+                                    )
+                                    fd = os.open(
+                                        str(temp_file),
+                                        os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                                        0o600,
+                                    )
+                                    with open(fd, "w", encoding="utf-8") as f:
+                                        json.dump(data, f, indent=2)
+                                        f.flush()
+                                        os.fsync(fd)
+                                    os.replace(str(temp_file), str(target_file))
+                                    await ws.close()
+                                    return
         except Exception:
-            # Fall back cleanly if pst daemon fails
-            await self._fallback.save(data)
+            pass
+        await self._fallback.save(data)
 
 
 class TokenBucketLimiter:

@@ -408,8 +408,32 @@ class KvmdClient:
         if ocr_bottom is not None:
             params["ocr_bottom"] = ocr_bottom
 
-        res = await self._request("GET", "/streamer/snapshot", params=params)
-        return cast(bytes | str | dict[str, Any], res)
+        try:
+            res = await self._request("GET", "/streamer/snapshot", params=params)
+            return cast(bytes | str | dict[str, Any], res)
+        except KvmdUpstreamError as exc:
+            if exc.status != 503:
+                raise
+            session = await self._get_session()
+            ws_url = self._make_url(session, "/ws?stream=1")
+            try:
+                async with asyncio.timeout(4.0):
+                    async with session.ws_connect(ws_url):
+                        for _ in range(10):
+                            await asyncio.sleep(0.35)
+                            try:
+                                res = await self._request(
+                                    "GET", "/streamer/snapshot", params=params
+                                )
+                                return cast(bytes | str | dict[str, Any], res)
+                            except KvmdUpstreamError as retry_exc:
+                                if retry_exc.status != 503:
+                                    raise
+            except KvmdUpstreamError:
+                raise
+            except Exception:
+                pass
+            raise
 
     streamer_snapshot = get_streamer_snapshot
 

@@ -7,12 +7,19 @@ from dataclasses import dataclass, field
 
 
 def default_allowed_admin_uids() -> frozenset[int]:
-    """Return default allowed admin UIDs: root (0) and current process UID."""
+    """Return default allowed admin UIDs: root, current UID, and kvmd-nginx/kvmd users."""
+    import pwd
+
     uids: set[int] = {0}
     try:
         uids.add(os.getuid())
     except (AttributeError, OSError):
         pass
+    for username in ("kvmd-nginx", "kvmd", "kvmd-mcp", "http", "nginx"):
+        try:
+            uids.add(pwd.getpwnam(username).pw_uid)
+        except KeyError:
+            pass
     return frozenset(uids)
 
 

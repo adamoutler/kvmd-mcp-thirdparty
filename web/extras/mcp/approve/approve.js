@@ -1,8 +1,11 @@
 "use strict";
 
 function getBasePath() {
-    // Detect base path from current pathname (e.g. /extras/mcp/approve -> /extras/mcp)
+    // Detect base path from current pathname (e.g. /extras/mcp/approve or /extras/mcp)
     const path = window.location.pathname;
+    if (path.startsWith("/extras/mcp")) {
+        return "/extras/mcp";
+    }
     const match = path.match(/^(.*)\/approve(?:\/.*)?$/);
     return match ? match[1] : "";
 }

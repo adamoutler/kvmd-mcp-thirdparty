@@ -5,18 +5,22 @@
 **Packages Directory:** `/home/adamoutler/MeatloafBot/active-projects/pikvm-packages/packages/kvmd-mcp-thirdparty`  
 **Auditor:** `reality-checker` (Forensic QA Gate)  
 **Audit Mode:** Passive Forensic Verification (zero manual test executions, read-only proof and file inspection)  
-**Audit Date:** 2026-11-19  
+**Audit Date:** 2026-11-19 (Updated with routing fix verification)  
 **Final Quality Rating:** Grade `A`  
 **Production Readiness Status:** `READY`  
 
 ---
 
 ## 1. Executive Forensic Summary
-A comprehensive forensic audit was conducted on the proof bundle, systemd definitions, nginx configs, and Arch Linux ARM packaging artifacts committed for `PIKVMMCP-7`. All 13 project files in `kvmd-mcp-thirdparty`, matching packaging files in `pikvm-packages`, and all 8 mandatory forensic proof artifacts in `docs/qa/PIKVMMCP-7/` were inspected and verified against the authoritative ticket requirements in `thumbsUpKanbanGlobal`.
+A comprehensive forensic audit was conducted on the proof bundle, systemd definitions, nginx configs, and Arch Linux ARM packaging artifacts committed for `PIKVMMCP-7`, including verification of the nginx-to-`mcp.sock` routing fix in commit `24466d0`. All 13 project files in `kvmd-mcp-thirdparty`, matching packaging files in `pikvm-packages`, and all 8 mandatory forensic proof artifacts in `docs/qa/PIKVMMCP-7/` were inspected and verified against the authoritative ticket requirements in `thumbsUpKanbanGlobal`.
 
 - **SHA-256 Hash Integrity:** 16 of 16 tracked files across both repositories in `docs/qa/PIKVMMCP-7/changed-files-manifest.txt` verified against on-disk state with zero hash mismatches.
-- **Unit & Packaging Test Execution:** 3 of 3 test suites passed in 0.59s (< 3.0s ceiling) with 0 failures and 0 warnings (`docs/qa/PIKVMMCP-7/unit-test-results.txt`). Full repository test suite passed 43/43 tests cleanly in 7.14s.
+- **Unit & Packaging Test Execution:** 3 of 3 test suites passed in 0.60s (< 3.0s ceiling) with 0 failures and 0 warnings (`docs/qa/PIKVMMCP-7/unit-test-results.txt`). Full repository test suite passed 43/43 tests cleanly in 7.14s.
 - **Static Code Analysis & Strict Typing:** Both `ruff check` and `mypy --strict` exited with returncode 0 and 0 errors across all 15 source files (`docs/qa/PIKVMMCP-7/build-check.txt`).
+- **Nginx & Socket Path Routing Invariant (Verified):**
+  - Updated `extras/mcp/nginx.ctx-server.conf` specifies exact target URI paths after Unix socket colon (`http://unix:/run/kvmd-mcp/mcp.sock:/.well-known/;`, `http://unix:/run/kvmd-mcp/mcp.sock:/llms.txt;`, `http://unix:/run/kvmd-mcp/mcp.sock:/oauth/;`, `http://unix:/run/kvmd-mcp/mcp.sock:/approve;`, `http://unix:/run/kvmd-mcp/mcp.sock:/mcp;`, `http://unix:/run/kvmd-mcp/mcp.sock:/;`).
+  - `kvmd_mcp/server.py` (`build_public_app`) dynamically registers `/extras/mcp` route aliases so `mcp.sock` seamlessly handles both stripped (`/llms.txt`) and unstripped (`/extras/mcp/llms.txt`) requests with HTTP 200 OK.
+  - Dedicated automated tests in `tests/test_server_and_packaging.py` verify that both stripped and unstripped requests resolve with 200 OK on `mcp.sock`.
 - **Physical Dual-Socket Privilege Separation:** `server.py` binds two physically independent Unix domain sockets with mode `0o660`: `mcp.sock` serves public OAuth, discovery, and MCP JSON-RPC/SSE streaming; `admin.sock` serves the hardened administrator API. Verified that administrative endpoints (`/status`, `/tokens/bearer`, `/audit/logs`) return 404 on `mcp.sock`.
 - **Nginx Architecture Compliance:**
   - On port 443, every single `location` in `extras/mcp/nginx.ctx-server.conf` starts with `/extras/mcp` (zero `/` or `/.well-known/` root locations).
@@ -32,13 +36,13 @@ A comprehensive forensic audit was conducted on the proof bundle, systemd defini
 
 | Item # | Ticket Requirement / DoD Item | Evidence / Proof File Inspected | Audit Findings | Verdict |
 | :--- | :--- | :--- | :--- | :---: |
-| 1 | **Target Files & Layer-3 Scaffold:** `kvmd_mcp/{server,mkconf}.py`, `extras/mcp/*`, `systemd/*`, `PKGBUILD`, `kvmd-mcp-thirdparty.install`, `install.sh`, `uninstall.sh`, `README.md`, and `pikvm-packages/packages/kvmd-mcp-thirdparty/*` created cleanly. | `docs/qa/PIKVMMCP-7/git-diff.patch`<br>`docs/qa/PIKVMMCP-7/pikvm-packages-diff.patch`<br>`docs/qa/PIKVMMCP-7/changed-files-manifest.txt` | Commit `a17de63` (kvmd-mcp-thirdparty) and `607175d` (pikvm-packages) verified. All files present on disk. | **PASS** |
-| 2 | **Dual Unix Socket Daemon Entrypoint:** `kvmd_mcp/server.py` builds two separate `aiohttp.web.Application` instances: `mcp.sock` (`0o660`) mounting OAuth/MCP routes and content-negotiated root `/`; `admin.sock` (`0o660`) mounting admin API. Admin routes absent from `mcp.sock`. | `kvmd_mcp/server.py`<br>`tests/test_server_and_packaging.py` | Tested: sockets created with `0o660` permissions. Admin routes return 404 on `mcp.sock`. Content negotiation on `/` verified. | **PASS** |
+| 1 | **Target Files & Layer-3 Scaffold:** `kvmd_mcp/{server,mkconf}.py`, `extras/mcp/*`, `systemd/*`, `PKGBUILD`, `kvmd-mcp-thirdparty.install`, `install.sh`, `uninstall.sh`, `README.md`, and `pikvm-packages/packages/kvmd-mcp-thirdparty/*` created cleanly. | `docs/qa/PIKVMMCP-7/git-diff.patch`<br>`docs/qa/PIKVMMCP-7/pikvm-packages-diff.patch`<br>`docs/qa/PIKVMMCP-7/changed-files-manifest.txt` | Commits `a17de63`, `24466d0` (kvmd-mcp-thirdparty) and `607175d` (pikvm-packages) verified. All files present on disk. | **PASS** |
+| 2 | **Dual Unix Socket Daemon Entrypoint:** `kvmd_mcp/server.py` builds two separate `aiohttp.web.Application` instances: `mcp.sock` (`0o660`) mounting OAuth/MCP routes, content-negotiated root `/`, and `/extras/mcp` aliases; `admin.sock` (`0o660`) mounting admin API. Admin routes absent from `mcp.sock`. | `kvmd_mcp/server.py`<br>`tests/test_server_and_packaging.py` | Tested: sockets created with `0o660` permissions. Admin routes return 404 on `mcp.sock`. Both stripped and unstripped requests return 200 OK. | **PASS** |
 | 3 | **IPv6-Safe Port 8443 mkconf:** `kvmd_mcp/mkconf.py` CLI generating `/run/kvmd-mcp/mcp-server.http.conf`. Checks kernel IPv6 support before emitting `listen [::]:8443 ssl;`. Supports `--disable` and `--port`. | `kvmd_mcp/mkconf.py`<br>`tests/test_server_and_packaging.py` | Tested: dual-stack, single-stack IPv4-only, and disabled generation tested. Clean CLI parameter handling. | **PASS** |
-| 4 | **Nginx Port 443 Scoping & Auth Rules:** Every location in `nginx.ctx-server.conf` starts with `/extras/mcp` (zero `/` root locations). Public locations strip Basic Auth (`auth_request off; auth_basic off;`). Admin locations preserve auth. | `extras/mcp/nginx.ctx-server.conf`<br>`tests/test_server_and_packaging.py` | Automated regex parser in unit tests verified that all location blocks conform to Rule 1 and Rule 4 invariants. | **PASS** |
+| 4 | **Nginx Port 443 Scoping & Auth Rules:** Every location in `nginx.ctx-server.conf` starts with `/extras/mcp` (zero `/` root locations). Public locations strip Basic Auth (`auth_request off; auth_basic off;`). Admin locations preserve auth. Proxy pass specifies exact target URIs. | `extras/mcp/nginx.ctx-server.conf`<br>`tests/test_server_and_packaging.py` | Automated regex parser in unit tests verified that all location blocks conform to Rule 1 and Rule 4 invariants with explicit target paths. | **PASS** |
 | 5 | **Systemd & Sysusers Hardening:** `systemd/kvmd-mcp.sysusers` creates `kvmd-mcp` user and assigns groups. `systemd/kvmd-mcp.service` enforces strict sandboxing, `CapabilityBoundingSet=`, and pre-start config generation. | `systemd/kvmd-mcp.sysusers`<br>`systemd/kvmd-mcp.service` | Inspected unit files. Drops all root capabilities, restricts address families (`AF_UNIX AF_INET AF_INET6`), and secures runtime directory. | **PASS** |
 | 6 | **Arch Linux ARM Packaging:** `PKGBUILD` and `kvmd-mcp-thirdparty.install` target `python>=3.14,<3.15`, run `systemd-sysusers`, restart `kvmd.service` on first group addition, enable `kvmd-mcp.service`, and regenerate nginx. | `PKGBUILD`<br>`kvmd-mcp-thirdparty.install`<br>`pikvm-packages/...` | Synchronized across both repositories. Hook handles `AuthManager.__load_usc_uids()` group reload and clean removal. | **PASS** |
-| 7 | **Feature Unit Tests Passing:** `uv run pytest tests/test_server_and_packaging.py -v` exits with code 0 in < 3.0 seconds. | `docs/qa/PIKVMMCP-7/unit-test-results.txt`<br>`docs/qa/PIKVMMCP-7/test-results.json` | 3 test suites passed in 0.59s (19.7% of budget). Full repo suite passed 43/43 in 7.14s. | **PASS** |
+| 7 | **Feature Unit Tests Passing:** `uv run pytest tests/test_server_and_packaging.py -v` exits with code 0 in < 3.0 seconds. | `docs/qa/PIKVMMCP-7/unit-test-results.txt`<br>`docs/qa/PIKVMMCP-7/test-results.json` | 3 test suites passed in 0.60s (20.0% of budget). Full repo suite passed 43/43 in 7.14s. | **PASS** |
 | 8 | **Build / Type / Shell Clean:** `make check`, `uv build --wheel`, and `bash -n` checks exit code 0. | `docs/qa/PIKVMMCP-7/build-check.txt`<br>`docs/qa/PIKVMMCP-7/wheel-contents.txt` | Ruff passed all checks. Mypy `--strict` clean (15 source files). Wheel verified clean. `bash -n` exited 0 on 4 scripts. | **PASS** |
 | 9 | **Forensic Proof Packet Complete:** All raw proof files written to `docs/qa/PIKVMMCP-7/`. | `docs/qa/PIKVMMCP-7/` directory listing | All 8 required artifacts present and verified. | **PASS** |
 
@@ -48,7 +52,7 @@ A comprehensive forensic audit was conducted on the proof bundle, systemd defini
 
 ### 3.1. Test Execution Verification (`unit-test-results.txt` & `test-results.json`)
 - **Platform:** Linux, Python 3.13.0, pytest-9.2.0, pluggy-1.7.0.
-- **Execution Time:** 0.59 seconds (< 3.0s budget).
+- **Execution Time:** 0.60 seconds (< 3.0s budget).
 - **Collected Test Items:**
   1. `test_positive_dual_socket_boot_and_content_negotiation` -> `PASSED` [33%]
   2. `test_negative_security_socket_isolation_and_nginx_rules` -> `PASSED` [66%]

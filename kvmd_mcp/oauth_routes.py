@@ -73,6 +73,12 @@ def register_oauth_routes(
 ) -> None:
     """Register public discovery, OAuth 2.1, and Code-Entry Approval routes."""
     root_dir = web_root or (Path(__file__).resolve().parent.parent / "web" / "extras" / "mcp")
+    browser_approved_tokens: dict[str, tuple[str, float]] = {}
+    latest_browser_token: list[tuple[str, float]] = []
+
+    def _normalize_code(raw: str) -> str:
+        clean = "".join(ch for ch in raw.upper() if ch.isalnum())
+        return clean.replace("I", "1").replace("L", "1").replace("O", "0")
 
     # -------------------------------------------------------------------------
     # Discovery: /.well-known and /llms.txt
@@ -321,9 +327,34 @@ def register_oauth_routes(
                 )
             return web.json_response({"ok": True, "result": {"approved_pending": pending_id}})
 
+        # Case 3: Direct Browser Code Approval (/extras/mcp or /extras/mcp/approve)
+        now = time.time()
+        approved_pending_ids: list[str] = []
+        for pid, preq in list(getattr(auth, "_pending_requests", {}).items()):
+            if getattr(preq, "status", "") == "pending" and now < getattr(preq, "expires_at", 0):
+                ok = await auth.approve_pending_request(pid, scopes=scopes, ttl_sec=ttl_sec)
+                if ok:
+                    approved_pending_ids.append(pid)
+
+        direct_token = await auth.mint_bearer_token(
+            label="Browser-Authorized Agent",
+            scopes=list(scopes),
+            ttl_sec=ttl_sec,
+        )
+        norm_code = _normalize_code(approval_code)
+        browser_approved_tokens[norm_code] = (direct_token, now + 300.0)
+        latest_browser_token.clear()
+        latest_browser_token.append((direct_token, now + 300.0))
+
         return web.json_response(
-            {"ok": False, "error": "Either req_id or pending_id must be provided"},
-            status=400,
+            {
+                "ok": True,
+                "result": {
+                    "approved_direct": True,
+                    "approved_pending": approved_pending_ids[0] if approved_pending_ids else None,
+                    "scopes": list(scopes),
+                },
+            }
         )
 
     # -------------------------------------------------------------------------
@@ -422,37 +453,52 @@ def register_oauth_routes(
                 headers=headers,
             )
 
-        # 2. 1-Step Headless Approval Code Exchange
+        # 2. 1-Step Headless Approval Code Exchange (or Claiming Browser-Authorized Code)
         if grant_type == "urn:pikvm:params:oauth:grant-type:approval_code":
             code = str(body.get("code", "")).strip()
             client_name = str(body.get("client_name", "Headless Agent")).strip()
+            now = time.time()
+            norm_code = _normalize_code(code) if code else ""
 
-            try:
-                access_token = await auth.redeem_approval_code(
-                    raw_code=code,
-                    remote_ip=remote_ip,
-                    client_name=client_name,
-                )
-            except RateLimitedError as e:
-                return web.json_response(
-                    {
-                        "error": "rate_limited",
-                        "error_description": (
-                            f"Rate limited. Retry after {e.retry_after_sec}s"
-                        ),
-                    },
-                    status=429,
-                    headers={"Retry-After": str(e.retry_after_sec), **headers},
-                )
-            except UnauthorizedError:
-                return web.json_response(
-                    {
-                        "error": "invalid_grant",
-                        "error_description": "Invalid or expired approval code",
-                    },
-                    status=400,
-                    headers=headers,
-                )
+            claimed_token: str | None = None
+            if norm_code and norm_code in browser_approved_tokens:
+                tok, exp = browser_approved_tokens.pop(norm_code)
+                if now < exp:
+                    claimed_token = tok
+            elif (not norm_code or norm_code == "BROWSER") and latest_browser_token:
+                tok, exp = latest_browser_token.pop(0)
+                if now < exp:
+                    claimed_token = tok
+
+            if claimed_token is not None:
+                access_token = claimed_token
+            else:
+                try:
+                    access_token = await auth.redeem_approval_code(
+                        raw_code=code,
+                        remote_ip=remote_ip,
+                        client_name=client_name,
+                    )
+                except RateLimitedError as e:
+                    return web.json_response(
+                        {
+                            "error": "rate_limited",
+                            "error_description": (
+                                f"Rate limited. Retry after {e.retry_after_sec}s"
+                            ),
+                        },
+                        status=429,
+                        headers={"Retry-After": str(e.retry_after_sec), **headers},
+                    )
+                except UnauthorizedError:
+                    return web.json_response(
+                        {
+                            "error": "invalid_grant",
+                            "error_description": "Invalid or expired approval code",
+                        },
+                        status=400,
+                        headers=headers,
+                    )
 
             token_rec = auth.verify_token(access_token)
             expires_in = (

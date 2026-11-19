@@ -23,6 +23,25 @@ from kvmd_mcp.oauth_routes import register_oauth_routes
 logger = logging.getLogger("kvmd_mcp.server")
 
 
+def _resolve_mcp_web_root(web_root: Path | None) -> Path:
+    default_root = Path(__file__).resolve().parent.parent / "web" / "extras" / "mcp"
+    if web_root is None:
+        return default_root
+    if (web_root / "extras" / "mcp").is_dir():
+        return web_root / "extras" / "mcp"
+    return web_root
+
+
+def _resolve_admin_web_root(web_root: Path | None) -> Path | None:
+    if web_root is None:
+        return None
+    if (web_root / "extras" / "mcp" / "admin").is_dir():
+        return web_root / "extras" / "mcp" / "admin"
+    if (web_root / "admin").is_dir():
+        return web_root / "admin"
+    return web_root
+
+
 def build_public_app(
     auth: AuthStore,
     kvmd: KvmdClient,
@@ -32,9 +51,12 @@ def build_public_app(
 ) -> tuple[web.Application, McpProtocolHandler]:
     """Build the public MCP aiohttp Application for mcp.sock."""
     app = web.Application()
+    effective_web_root = _resolve_mcp_web_root(web_root)
 
     # 1. Register public discovery, OAuth 2.1 routes, and approve static assets
-    register_oauth_routes(app, auth=auth, audit=audit, config=config, web_root=web_root)
+    register_oauth_routes(
+        app, auth=auth, audit=audit, config=config, web_root=effective_web_root
+    )
 
     # 2. Register MCP JSON-RPC and SSE streaming protocol endpoints
     mcp_handler = register_mcp_routes(app, auth=auth, kvmd=kvmd, audit=audit, config=config)
@@ -45,9 +67,6 @@ def build_public_app(
     app.router.add_delete("/extras/mcp/mcp", mcp_handler.handle_mcp_delete)
     app.router.add_get("/extras/mcp/sse", mcp_handler.handle_sse_get)
     app.router.add_post("/extras/mcp/messages", mcp_handler.handle_messages_post)
-
-    default_root = Path(__file__).resolve().parent.parent / "web" / "extras" / "mcp"
-    effective_web_root = web_root or default_root
 
     # 3. Content-negotiated root handler (GET Accept: text/html serves Approve UI; else MCP)
     async def handle_content_negotiated_root(request: web.Request) -> web.StreamResponse:
@@ -108,7 +127,9 @@ def build_admin_app(
     web_root: Path | None = None,
 ) -> web.Application:
     """Build the hardened admin aiohttp Application for admin.sock."""
-    return create_admin_app(auth, kvmd, audit, config, web_root=web_root)
+    return create_admin_app(
+        auth, kvmd, audit, config, web_root=_resolve_admin_web_root(web_root)
+    )
 
 
 def _init_storage_backend(config: ServerConfig) -> StorageBackend:

@@ -1,0 +1,25 @@
+Archive:  dist/kvmd_mcp_thirdparty-0.1.0-py3-none-any.whl
+  Length      Date    Time    Name
+---------  ---------- -----   ----
+     1243  2026-11-19 18:33   kvmd_mcp/__init__.py
+    25460  2026-11-19 19:12   kvmd_mcp/admin_routes.py
+     4220  2026-11-19 18:34   kvmd_mcp/audit.py
+    41748  2026-11-19 18:53   kvmd_mcp/auth_store.py
+     1050  2026-11-19 18:34   kvmd_mcp/config.py
+     2256  2026-11-19 18:32   kvmd_mcp/errors.py
+    33973  2026-11-19 18:51   kvmd_mcp/kvmd_client.py
+     4333  2026-11-19 19:00   kvmd_mcp/llms_txt.py
+     3260  2026-11-19 18:32   kvmd_mcp/logging.py
+    21250  2026-11-19 19:13   kvmd_mcp/mcp_protocol.py
+     3914  2026-11-19 19:29   kvmd_mcp/mkconf.py
+    22907  2026-11-19 19:02   kvmd_mcp/oauth_routes.py
+     4408  2026-11-19 18:32   kvmd_mcp/scopes.py
+    11120  2026-11-19 19:29   kvmd_mcp/server.py
+    33081  2026-11-19 19:12   kvmd_mcp/tools.py
+     3992  2026-11-19 19:34   kvmd_mcp_thirdparty-0.1.0.dist-info/METADATA
+       91  2026-11-19 19:34   kvmd_mcp_thirdparty-0.1.0.dist-info/WHEEL
+       89  2026-11-19 19:34   kvmd_mcp_thirdparty-0.1.0.dist-info/entry_points.txt
+        9  2026-11-19 19:34   kvmd_mcp_thirdparty-0.1.0.dist-info/top_level.txt
+     1614  2026-11-19 19:34   kvmd_mcp_thirdparty-0.1.0.dist-info/RECORD
+---------                     -------
+   220018                     20 files

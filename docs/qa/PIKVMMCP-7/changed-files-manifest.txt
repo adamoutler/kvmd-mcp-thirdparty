@@ -1,0 +1,34 @@
+f2f63eeba2e36561644d40b90995fcc972a266c06f74320a01d4ce85f06c0d1e  kvmd_mcp/server.py
+b9d74ef9f1ff7cfca12ad9cb5cdff242a9d810b014414512551d77221ef6fce4  kvmd_mcp/mkconf.py
+52af29f28d61927a3d0065eb305aae6bd9c3ab3282872a2d93ba43483d181501  extras/mcp/manifest.yaml
+3aeb7b0db818729c290872b4d3d6c840f17cb71629c009dfebec9dbfb5191939  extras/mcp/nginx.ctx-http.conf
+de18678f038cd49461a97ee98e90850afa3473936f932a66093fcb370eeb2d38  extras/mcp/nginx.ctx-server.conf
+91bfb23448a3d19d5b8758b16046ea6226c3de7b8acdaeadcba776c4fbf075b9  systemd/kvmd-mcp.service
+c16bdb1728809c6946a2bcff8088965439cf18ce8dc04e4c5b0d3b9c85381862  systemd/kvmd-mcp.sysusers
+cb4edf97ca920055fad9f230c5476b82a6b4fa7ab4ee4875a0df2ecd25c75270  PKGBUILD
+f8c2c524498cb6177f04f79fa8b195038d3c4d710238e808e2a72879ab804ff9  kvmd-mcp-thirdparty.install
+8559062d374000a02cde60eeabf9e6ce28d20536448cd96a372ca9f420580881  install.sh
+6fb9136f60143242fdfee1761ca318f52004dc2ecdd9aaf784134f73a9fa84c9  uninstall.sh
+14eb1f901c0d65f65e6daf3154328db3792f20bc2d1a1c20e4d4003e96911050  README.md
+1b63da532807003691814bcb3789b193382a55d40b423739d666799a7ad0dcfd  tests/test_server_and_packaging.py
+cb4edf97ca920055fad9f230c5476b82a6b4fa7ab4ee4875a0df2ecd25c75270  /home/adamoutler/MeatloafBot/active-projects/pikvm-packages/packages/kvmd-mcp-thirdparty/PKGBUILD
+f8c2c524498cb6177f04f79fa8b195038d3c4d710238e808e2a72879ab804ff9  /home/adamoutler/MeatloafBot/active-projects/pikvm-packages/packages/kvmd-mcp-thirdparty/kvmd-mcp-thirdparty.install
+0c9110c11a128e5d6029f6e4b92b32467ef4ef660b7d74392c484e66918de1a6  /home/adamoutler/MeatloafBot/active-projects/pikvm-packages/packages/kvmd-mcp-thirdparty/update.mk
+---
+  312 kvmd_mcp/server.py
+  142 kvmd_mcp/mkconf.py
+    6 extras/mcp/manifest.yaml
+    1 extras/mcp/nginx.ctx-http.conf
+  126 extras/mcp/nginx.ctx-server.conf
+   34 systemd/kvmd-mcp.service
+    7 systemd/kvmd-mcp.sysusers
+   55 PKGBUILD
+   60 kvmd-mcp-thirdparty.install
+   63 install.sh
+   25 uninstall.sh
+  130 README.md
+  244 tests/test_server_and_packaging.py
+   55 /home/adamoutler/MeatloafBot/active-projects/pikvm-packages/packages/kvmd-mcp-thirdparty/PKGBUILD
+   60 /home/adamoutler/MeatloafBot/active-projects/pikvm-packages/packages/kvmd-mcp-thirdparty/kvmd-mcp-thirdparty.install
+    6 /home/adamoutler/MeatloafBot/active-projects/pikvm-packages/packages/kvmd-mcp-thirdparty/update.mk
+ 1326 total

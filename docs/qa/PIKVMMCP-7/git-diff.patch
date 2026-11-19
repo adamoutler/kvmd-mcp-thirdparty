@@ -1,0 +1,1304 @@
+commit a17de63029336b46c392691d5f2dfba5f5cd31e4
+Author: Adam Outler <adamoutler@gmail.com>
+Date:   Thu Nov 19 14:33:05 2026 -0500
+
+    feat(server): dual-socket entrypoint, IPv6-safe mkconf, nginx config, systemd sandboxing, and PKGBUILD (PIKVMMCP-7)
+---
+ PKGBUILD                           |  55 +++++++
+ README.md                          | 130 ++++++++++++++++
+ extras/mcp/manifest.yaml           |   6 +
+ extras/mcp/nginx.ctx-http.conf     |   1 +
+ extras/mcp/nginx.ctx-server.conf   | 126 +++++++++++++++
+ install.sh                         |  63 ++++++++
+ kvmd-mcp-thirdparty.install        |  60 +++++++
+ kvmd_mcp/mkconf.py                 | 142 +++++++++++++++++
+ kvmd_mcp/server.py                 | 312 +++++++++++++++++++++++++++++++++++++
+ systemd/kvmd-mcp.service           |  34 ++++
+ systemd/kvmd-mcp.sysusers          |   7 +
+ tests/test_server_and_packaging.py | 244 +++++++++++++++++++++++++++++
+ uninstall.sh                       |  25 +++
+ 13 files changed, 1205 insertions(+)
+
+diff --git a/PKGBUILD b/PKGBUILD
+new file mode 100644
+index 0000000..1026afb
+--- /dev/null
++++ b/PKGBUILD
+@@ -0,0 +1,55 @@
++# Maintainer: Adam Outler <adamoutler@gmail.com>
++
++pkgname=kvmd-mcp-thirdparty
++pkgver=0.1.0
++pkgrel=1
++pkgdesc="PiKVM - Model Context Protocol (MCP) Server (third-party)"
++url="https://github.com/adamoutler/kvmd-mcp-thirdparty"
++license=(GPL-3.0-or-later)
++arch=(any)
++depends=(
++	"python>=3.14"
++	"python<3.15"
++	kvmd
++	python-aiohttp
++	python-pillow
++)
++makedepends=(
++	python-build
++	python-installer
++	python-wheel
++	python-setuptools
++)
++install=$pkgname.install
++source=(
++	"$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz"
++	"$pkgname.install"
++)
++md5sums=(
++	SKIP
++	SKIP
++)
++
++build() {
++	cd "$srcdir/$pkgname-$pkgver"
++	python -m build --wheel --no-isolation
++}
++
++package() {
++	cd "$srcdir/$pkgname-$pkgver"
++	python -m installer --destdir="$pkgdir" dist/*.whl
++
++	install -Dm644 systemd/kvmd-mcp.service "$pkgdir/usr/lib/systemd/system/kvmd-mcp.service"
++	install -Dm644 systemd/kvmd-mcp.sysusers "$pkgdir/usr/lib/sysusers.d/kvmd-mcp.conf"
++
++	install -dm755 "$pkgdir/usr/share/kvmd/extras/mcp"
++	install -Dm644 extras/mcp/manifest.yaml extras/mcp/nginx.ctx-http.conf extras/mcp/nginx.ctx-server.conf "$pkgdir/usr/share/kvmd/extras/mcp/"
++
++	install -dm755 "$pkgdir/usr/share/kvmd/web/extras/mcp/admin"
++	install -Dm644 web/extras/mcp/admin/index.html web/extras/mcp/admin/mcp.css web/extras/mcp/admin/mcp.js web/extras/mcp/admin/mcp.svg "$pkgdir/usr/share/kvmd/web/extras/mcp/admin/"
++
++	install -dm755 "$pkgdir/usr/share/kvmd/web/extras/mcp/approve"
++	install -Dm644 web/extras/mcp/approve/index.html web/extras/mcp/approve/approve.css web/extras/mcp/approve/approve.js "$pkgdir/usr/share/kvmd/web/extras/mcp/approve/"
++
++	install -dm700 "$pkgdir/var/lib/kvmd-mcp"
++}
+diff --git a/README.md b/README.md
+new file mode 100644
+index 0000000..cf97142
+--- /dev/null
++++ b/README.md
+@@ -0,0 +1,130 @@
++# PiKVM Model Context Protocol (MCP) Server (`kvmd-mcp-thirdparty`)
++
++A hardened, unprivileged Model Context Protocol (MCP) daemon and Web UI plugin for PiKVM appliances. This daemon allows AI agents and automation harnesses to securely interact with physical computer hardware through standardized Model Context Protocol JSON-RPC and SSE transports.
++
++## Architecture & Security Model
++
++The daemon implements a 4-layer acyclic architecture with strict privilege separation and defense in depth:
++
++```
+++--------------------------------------------------------------------------+
++| Layer 3: Presentation, Dual Sockets & Packaging                          |
++| - kvmd_mcp.server (mcp.sock & admin.sock)                                |
++| - kvmd_mcp.mkconf (IPv6-safe dedicated port 8443 generator)               |
++| - web/extras/mcp/admin (PiKVM Admin Console SPA)                         |
++| - web/extras/mcp/approve (Code-Entry One-Time Approval UI)               |
+++--------------------------------------------------------------------------+
++                                     |
+++--------------------------------------------------------------------------+
++| Layer 2: Protocol Handlers & Web Routes                                  |
++| - kvmd_mcp.mcp_protocol (Streamable HTTP, SSE, tools/call dispatch)      |
++| - kvmd_mcp.oauth_routes (RFC 8414/9728 discovery, DCR, PKCE S256)        |
++| - kvmd_mcp.admin_routes (SO_PEERCRED + CSRF Unix domain admin API)       |
++| - kvmd_mcp.llms_txt (Dynamic system capability guide)                    |
++| - kvmd_mcp.tools (12 canonical tool handlers)                            |
+++--------------------------------------------------------------------------+
++                                     |
+++--------------------------------------------------------------------------+
++| Layer 1: Core Domain & Upstream Clients                                  |
++| - kvmd_mcp.auth_store (SHA-256 tokens, Crockford codes, rate limiter)    |
++| - kvmd_mcp.kvmd_client (SSRF-hardened upstream PiKVM client)             |
+++--------------------------------------------------------------------------+
++                                     |
+++--------------------------------------------------------------------------+
++| Layer 0: Scaffolding, Configuration & Foundation                         |
++| - kvmd_mcp.config (Frozen ServerConfig)                                  |
++| - kvmd_mcp.errors (Typed error hierarchy)                                |
++| - kvmd_mcp.scopes (12 canonical capability scopes)                       |
++| - kvmd_mcp.logging (Sanitized semantic logging)                          |
++| - kvmd_mcp.audit (Ring-buffered non-blocking AuditBus)                   |
+++--------------------------------------------------------------------------+
++```
++
++### Physical Dual Unix-Domain Socket Isolation
++
++The daemon binds two physically separated Unix domain sockets in `/run/kvmd-mcp/` (mode `0o660`, group `kvmd-nginx`):
++
++1. **`mcp.sock` (Public MCP & OAuth Socket)**:
++   - Mounts public discovery (`/.well-known/oauth-authorization-server`, `/.well-known/oauth-protected-resource`).
++   - Mounts `llms.txt` system documentation.
++   - Mounts OAuth 2.1 routes (`/oauth/register`, `/oauth/authorize`, `/oauth/token`, `/oauth/device`, `/oauth/revoke`).
++   - Mounts One-Time Code Entry Approval UI (`/approve`).
++   - Mounts Model Context Protocol endpoints (`/mcp`, `/sse`, `/messages`).
++   - Serves content-negotiated root `/` (browser requests receive the Approval UI; MCP clients receive Streamable HTTP).
++   - **Security Invariant**: Admin routes (`/status`, `/tokens/bearer`, `/audit/logs`, etc.) are structurally absent from `mcp.sock`.
++
++2. **`admin.sock` (Hardened Local Admin Socket)**:
++   - Accessible only to authorized local administrative processes (PiKVM Web UI).
++   - Enforces kernel-level `SO_PEERCRED` caller UID verification (`root`, `kvmd`, `kvmd-nginx`).
++   - Enforces `X-KVMD-MCP: 1` custom header verification to eliminate cross-site request forgery.
++   - Hosts administrative REST and WebSocket endpoints for token management, audit log streaming, and live connection status.
++
++### Nginx Integration & Dedicated Port 8443
++
++- **Port 443 (`nginx.ctx-server.conf`)**:
++  - Zero root `/` locations on port 443 to preserve existing PiKVM Web UI routing.
++  - Every plugin location begins with `/extras/mcp`.
++  - Administrative routes (`/extras/mcp/admin/`) require standard PiKVM login via `auth_request /auth_check;`.
++  - Public routes (`/extras/mcp/mcp`, `/extras/mcp/oauth/`, `/extras/mcp/approve`, `/extras/mcp/llms.txt`, etc.) strip Basic Authentication (`auth_request off; auth_basic off;`).
++- **Dedicated Port 8443 (`nginx.ctx-http.conf` + `kvmd-mcp-mkconf`)**:
++  - Provides a dedicated clean URL space (`https://<pikvm>:8443/mcp`) for AI agents.
++  - Generates IPv6-safe configuration (`listen 0.0.0.0:8443 ssl;` and conditionally `listen [::]:8443 ssl;` only if IPv6 is active in the running kernel).
++
++### Systemd Sandboxing
++
++The daemon runs under an unprivileged dedicated service user (`kvmd-mcp`) with strict systemd security directives:
++- `User=kvmd-mcp`
++- `Group=kvmd-nginx`
++- `SupplementaryGroups=kvmd kvmd-selfauth kvmd-pst`
++- `NoNewPrivileges=yes`
++- `ProtectSystem=strict`
++- `PrivateTmp=yes`
++- `CapabilityBoundingSet=`
++- `StateDirectory=kvmd-mcp` (mode `0700`)
++- `RuntimeDirectory=kvmd-mcp` (mode `0750`)
++
++## Canonical 12-Scope Capability Registry
++
++All MCP operations and upstream hardware calls are strictly gated by fine-grained capability scopes:
++
++| Scope | Description | Implies |
++| :--- | :--- | :--- |
++| `vision` | Real-time video frame streaming and snapshot capture | None |
++| `ocr` | Server-side OCR text extraction from display | `vision` |
++| `mouse` | Mouse movement, clicks, scrolling, and absolute coordinates | None |
++| `keyboard` | Keystroke sending, key down/up, text typing | None |
++| `touch` | Absolute touch emulation, gestures, taps, swipes | None |
++| `atx` | ATX hardware power control (power on, reset, power off) | None |
++| `msd_ro` | Read-only virtual media mounting | None |
++| `msd_rwd` | Read-write virtual media mounting and drive control | `msd_ro` |
++| `gpio` | Low-level GPIO pin reading and pulse control | None |
++| `switch` | Video input source switching (HDMI switch matrix) | None |
++| `hid_config` | Keyboard/mouse hardware reset and HID state overrides | `mouse`, `keyboard`, `touch` |
++| `system` | Host OS metrics, uptime, thermal sensors, and logs | None |
++
++## Installation & Deployment
++
++### Arch Linux ARM (PKGBUILD)
++
++```bash
++makepkg -sri
++```
++
++### Manual Installation Script
++
++```bash
++sudo ./install.sh
++```
++
++### Verification & Testing
++
++```bash
++# Run full unit and integration test suite
++uv run pytest -v
++
++# Run strict code quality and type checks
++make check
++
++# Build standard wheel package
++uv build --wheel
++```
+diff --git a/extras/mcp/manifest.yaml b/extras/mcp/manifest.yaml
+new file mode 100644
+index 0000000..18fbb3b
+--- /dev/null
++++ b/extras/mcp/manifest.yaml
+@@ -0,0 +1,6 @@
++name: MCP / AI Agents
++description: Manage Model Context Protocol AI agent access, scopes, OAuth codes, and live audit logs
++icon: extras/mcp/admin/mcp.svg
++path: extras/mcp/admin
++daemon: kvmd-mcp
++place: 26
+diff --git a/extras/mcp/nginx.ctx-http.conf b/extras/mcp/nginx.ctx-http.conf
+new file mode 100644
+index 0000000..23e66ea
+--- /dev/null
++++ b/extras/mcp/nginx.ctx-http.conf
+@@ -0,0 +1 @@
++include /run/kvmd-mcp/*.http.conf;
+diff --git a/extras/mcp/nginx.ctx-server.conf b/extras/mcp/nginx.ctx-server.conf
+new file mode 100644
+index 0000000..9353efe
+--- /dev/null
++++ b/extras/mcp/nginx.ctx-server.conf
+@@ -0,0 +1,126 @@
++# PiKVM MCP Server - Plugin scoped nginx configuration (Port 443)
++# Every location MUST start with /extras/mcp. Zero root / locations on port 443.
++
++# ---------------------------------------------------------------------------
++# Admin Console & WebSocket API (Protected by PiKVM Web UI Auth)
++# ---------------------------------------------------------------------------
++
++location /extras/mcp/admin/ {
++    alias /usr/share/kvmd/web/extras/mcp/admin/;
++    include /etc/kvmd/nginx/loc-login.conf;
++}
++
++location /extras/mcp/admin/api/ws {
++    proxy_pass http://unix:/run/kvmd-mcp/admin.sock:/ws;
++    include /etc/kvmd/nginx/loc-websocket.conf;
++    proxy_set_header Host $http_host;
++    proxy_set_header X-Forwarded-Proto $scheme;
++    proxy_set_header X-Forwarded-For $remote_addr;
++    proxy_set_header Cookie "";
++    proxy_set_header Authorization "";
++    proxy_set_header X-KVMD-Passwd "";
++}
++
++location /extras/mcp/admin/api/ {
++    proxy_pass http://unix:/run/kvmd-mcp/admin.sock:/;
++    proxy_set_header Host $http_host;
++    proxy_set_header X-Forwarded-Proto $scheme;
++    proxy_set_header X-Forwarded-For $remote_addr;
++    proxy_set_header Cookie "";
++    proxy_set_header Authorization "";
++    proxy_set_header X-KVMD-Passwd "";
++}
++
++# ---------------------------------------------------------------------------
++# Public Discovery, llms.txt, OAuth 2.1, Approve UI & MCP API (Basic Auth Stripped)
++# ---------------------------------------------------------------------------
++
++location /extras/mcp/.well-known/ {
++    auth_request off;
++    auth_basic off;
++    proxy_pass http://unix:/run/kvmd-mcp/mcp.sock:;
++    proxy_set_header Host $http_host;
++    proxy_set_header X-Forwarded-Proto $scheme;
++    proxy_set_header X-Forwarded-For $remote_addr;
++    proxy_set_header X-MCP-Base-Path "/extras/mcp";
++    proxy_set_header Cookie "";
++    proxy_set_header X-KVMD-Passwd "";
++    client_max_body_size 4m;
++    include /etc/kvmd/nginx/loc-nobuffering.conf;
++    proxy_read_timeout 3600s;
++}
++
++location /extras/mcp/llms.txt {
++    auth_request off;
++    auth_basic off;
++    proxy_pass http://unix:/run/kvmd-mcp/mcp.sock:;
++    proxy_set_header Host $http_host;
++    proxy_set_header X-Forwarded-Proto $scheme;
++    proxy_set_header X-Forwarded-For $remote_addr;
++    proxy_set_header X-MCP-Base-Path "/extras/mcp";
++    proxy_set_header Cookie "";
++    proxy_set_header X-KVMD-Passwd "";
++    client_max_body_size 4m;
++    include /etc/kvmd/nginx/loc-nobuffering.conf;
++    proxy_read_timeout 3600s;
++}
++
++location /extras/mcp/oauth/ {
++    auth_request off;
++    auth_basic off;
++    proxy_pass http://unix:/run/kvmd-mcp/mcp.sock:;
++    proxy_set_header Host $http_host;
++    proxy_set_header X-Forwarded-Proto $scheme;
++    proxy_set_header X-Forwarded-For $remote_addr;
++    proxy_set_header X-MCP-Base-Path "/extras/mcp";
++    proxy_set_header Cookie "";
++    proxy_set_header X-KVMD-Passwd "";
++    client_max_body_size 4m;
++    include /etc/kvmd/nginx/loc-nobuffering.conf;
++    proxy_read_timeout 3600s;
++}
++
++location /extras/mcp/approve {
++    auth_request off;
++    auth_basic off;
++    proxy_pass http://unix:/run/kvmd-mcp/mcp.sock:;
++    proxy_set_header Host $http_host;
++    proxy_set_header X-Forwarded-Proto $scheme;
++    proxy_set_header X-Forwarded-For $remote_addr;
++    proxy_set_header X-MCP-Base-Path "/extras/mcp";
++    proxy_set_header Cookie "";
++    proxy_set_header X-KVMD-Passwd "";
++    client_max_body_size 4m;
++    include /etc/kvmd/nginx/loc-nobuffering.conf;
++    proxy_read_timeout 3600s;
++}
++
++location /extras/mcp/mcp {
++    auth_request off;
++    auth_basic off;
++    proxy_pass http://unix:/run/kvmd-mcp/mcp.sock:;
++    proxy_set_header Host $http_host;
++    proxy_set_header X-Forwarded-Proto $scheme;
++    proxy_set_header X-Forwarded-For $remote_addr;
++    proxy_set_header X-MCP-Base-Path "/extras/mcp";
++    proxy_set_header Cookie "";
++    proxy_set_header X-KVMD-Passwd "";
++    client_max_body_size 4m;
++    include /etc/kvmd/nginx/loc-nobuffering.conf;
++    proxy_read_timeout 3600s;
++}
++
++location /extras/mcp {
++    auth_request off;
++    auth_basic off;
++    proxy_pass http://unix:/run/kvmd-mcp/mcp.sock:;
++    proxy_set_header Host $http_host;
++    proxy_set_header X-Forwarded-Proto $scheme;
++    proxy_set_header X-Forwarded-For $remote_addr;
++    proxy_set_header X-MCP-Base-Path "/extras/mcp";
++    proxy_set_header Cookie "";
++    proxy_set_header X-KVMD-Passwd "";
++    client_max_body_size 4m;
++    include /etc/kvmd/nginx/loc-nobuffering.conf;
++    proxy_read_timeout 3600s;
++}
+diff --git a/install.sh b/install.sh
+new file mode 100755
+index 0000000..4911797
+--- /dev/null
++++ b/install.sh
+@@ -0,0 +1,63 @@
++#!/bin/bash
++# Install PiKVM Model Context Protocol Plugin (kvmd-mcp-thirdparty)
++set -euo pipefail
++
++SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++
++if command -v rw >/dev/null 2>&1 && awk '$2=="/" && $4~/(^|,)ro(,|$)/{f=1} END{exit !f}' /proc/mounts; then
++    rw
++    trap 'ro || true' EXIT
++fi
++
++echo "[*] Setting up systemd sysusers..."
++cp "${SCRIPT_DIR}/systemd/kvmd-mcp.sysusers" /usr/lib/sysusers.d/kvmd-mcp.conf
++systemd-sysusers kvmd-mcp.conf || true
++
++echo "[*] Ensuring state directory exists..."
++mkdir -p /var/lib/kvmd-mcp
++chown kvmd-mcp:kvmd-mcp /var/lib/kvmd-mcp
++chmod 700 /var/lib/kvmd-mcp
++
++echo "[*] Building and installing kvmd_mcp Python package..."
++cd "${SCRIPT_DIR}"
++python -m build --wheel --no-isolation
++python -m installer dist/*.whl
++
++echo "[*] Installing PiKVM Extra manifest & nginx context to /usr/share/kvmd/extras/mcp..."
++mkdir -p /usr/share/kvmd/extras/mcp
++cp "${SCRIPT_DIR}/extras/mcp/manifest.yaml" /usr/share/kvmd/extras/mcp/manifest.yaml
++cp "${SCRIPT_DIR}/extras/mcp/nginx.ctx-http.conf" /usr/share/kvmd/extras/mcp/nginx.ctx-http.conf
++cp "${SCRIPT_DIR}/extras/mcp/nginx.ctx-server.conf" /usr/share/kvmd/extras/mcp/nginx.ctx-server.conf
++
++echo "[*] Installing Web UI assets to /usr/share/kvmd/web/extras/mcp..."
++mkdir -p /usr/share/kvmd/web/extras/mcp/admin
++cp "${SCRIPT_DIR}/web/extras/mcp/admin/index.html" /usr/share/kvmd/web/extras/mcp/admin/index.html
++cp "${SCRIPT_DIR}/web/extras/mcp/admin/mcp.css" /usr/share/kvmd/web/extras/mcp/admin/mcp.css
++cp "${SCRIPT_DIR}/web/extras/mcp/admin/mcp.js" /usr/share/kvmd/web/extras/mcp/admin/mcp.js
++cp "${SCRIPT_DIR}/web/extras/mcp/admin/mcp.svg" /usr/share/kvmd/web/extras/mcp/admin/mcp.svg
++
++mkdir -p /usr/share/kvmd/web/extras/mcp/approve
++cp "${SCRIPT_DIR}/web/extras/mcp/approve/index.html" /usr/share/kvmd/web/extras/mcp/approve/index.html
++cp "${SCRIPT_DIR}/web/extras/mcp/approve/approve.css" /usr/share/kvmd/web/extras/mcp/approve/approve.css
++cp "${SCRIPT_DIR}/web/extras/mcp/approve/approve.js" /usr/share/kvmd/web/extras/mcp/approve/approve.js
++
++echo "[*] Installing and enabling kvmd-mcp.service..."
++cp "${SCRIPT_DIR}/systemd/kvmd-mcp.service" /usr/lib/systemd/system/kvmd-mcp.service
++systemctl daemon-reload
++rm -f /run/kvmd-mcp/mcp.sock /run/kvmd-mcp/admin.sock
++
++if systemctl is-active --quiet kvmd.service; then
++    echo "[*] Restarting kvmd.service for group membership refresh..."
++    systemctl restart kvmd.service || true
++fi
++
++systemctl enable --now kvmd-mcp.service
++systemctl restart kvmd-mcp.service
++
++echo "[*] Regenerating nginx config and reloading kvmd-nginx.service..."
++if [ -x /usr/bin/kvmd-nginx-mkconf ]; then
++    /usr/bin/kvmd-nginx-mkconf /etc/kvmd/nginx/nginx.conf.mako /run/kvmd/nginx.conf
++fi
++systemctl reload-or-restart kvmd-nginx.service
++
++echo "[+] PiKVM MCP Plugin installed successfully!"
+diff --git a/kvmd-mcp-thirdparty.install b/kvmd-mcp-thirdparty.install
+new file mode 100644
+index 0000000..71dbdd9
+--- /dev/null
++++ b/kvmd-mcp-thirdparty.install
+@@ -0,0 +1,60 @@
++# shellcheck disable=SC2148
++
++post_install() {
++	post_upgrade "$1" ""
++}
++
++post_upgrade() {
++	echo "==> Setting up systemd-sysusers for kvmd-mcp ..."
++	systemd-sysusers kvmd-mcp.conf 2>/dev/null || true
++
++	echo "==> Ensuring KVMD-MCP state directory permissions ..."
++	if [ -d /var/lib/kvmd-mcp ]; then
++		chown kvmd-mcp:kvmd-mcp /var/lib/kvmd-mcp || true
++		chmod 700 /var/lib/kvmd-mcp || true
++	fi
++
++	rm -f /run/kvmd-mcp/mcp.sock /run/kvmd-mcp/admin.sock 2>/dev/null || true
++
++	if [ -d /run/systemd/system ]; then
++		echo "==> Reloading systemd daemon ..."
++		systemctl daemon-reload || true
++
++		# Restart kvmd.service so AuthManager.__load_usc_uids() picks up kvmd-mcp group
++		if systemctl is-active --quiet kvmd.service; then
++			echo "==> Restarting kvmd.service for group membership reload ..."
++			systemctl restart kvmd.service || true
++		fi
++
++		echo "==> Enabling and starting kvmd-mcp.service ..."
++		systemctl enable kvmd-mcp.service 2>/dev/null || true
++		systemctl restart kvmd-mcp.service || true
++
++		if systemctl is-active --quiet kvmd-nginx.service; then
++			echo "==> Reloading kvmd-nginx.service to load /extras/mcp ..."
++			if [ -x /usr/bin/kvmd-nginx-mkconf ]; then
++				/usr/bin/kvmd-nginx-mkconf /etc/kvmd/nginx/nginx.conf.mako /run/kvmd/nginx.conf || true
++			fi
++			systemctl reload-or-restart kvmd-nginx.service || true
++		fi
++	fi
++}
++
++pre_remove() {
++	if [ -d /run/systemd/system ]; then
++		systemctl disable --now kvmd-mcp.service 2>/dev/null || true
++	fi
++	rm -f /run/kvmd-mcp/mcp.sock /run/kvmd-mcp/admin.sock 2>/dev/null || true
++}
++
++post_remove() {
++	if [ -d /run/systemd/system ]; then
++		systemctl daemon-reload || true
++		if systemctl is-active --quiet kvmd-nginx.service; then
++			if [ -x /usr/bin/kvmd-nginx-mkconf ]; then
++				/usr/bin/kvmd-nginx-mkconf /etc/kvmd/nginx/nginx.conf.mako /run/kvmd/nginx.conf || true
++			fi
++			systemctl reload-or-restart kvmd-nginx.service || true
++		fi
++	fi
++}
+diff --git a/kvmd_mcp/mkconf.py b/kvmd_mcp/mkconf.py
+new file mode 100644
+index 0000000..4c43fcb
+--- /dev/null
++++ b/kvmd_mcp/mkconf.py
+@@ -0,0 +1,142 @@
++"""IPv6-safe nginx port 8443 configuration generator for kvmd-mcp."""
++
++from __future__ import annotations
++
++import argparse
++import socket
++import sys
++from pathlib import Path
++
++
++def is_ipv6_supported() -> bool:
++    """Check if IPv6 is supported and active in the kernel."""
++    if not getattr(socket, "has_ipv6", False):
++        return False
++    try:
++        sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
++        try:
++            sock.bind(("::1", 0))
++            return True
++        finally:
++            sock.close()
++    except OSError:
++        return False
++
++
++def generate_nginx_conf(
++    port: int = 8443,
++    ipv6: bool = True,
++    disabled: bool = False,
++    mcp_sock_path: str = "/run/kvmd-mcp/mcp.sock",
++) -> str:
++    """Generate nginx server configuration block for dedicated MCP HTTPS port."""
++    if disabled:
++        return "# PiKVM MCP dedicated HTTPS port is disabled\n"
++
++    ipv6_line = f"    listen [::]:{port} ssl;\n" if ipv6 else ""
++
++    locations = [
++        "/",
++        "/.well-known/",
++        "/llms.txt",
++        "/oauth/",
++        "/approve",
++        "/mcp",
++    ]
++
++    loc_blocks: list[str] = []
++    for loc in locations:
++        loc_blocks.append(
++            f"    location {loc} {{\n"
++            f"        proxy_pass http://unix:{mcp_sock_path}:;\n"
++            "        proxy_set_header Host $http_host;\n"
++            "        proxy_set_header X-Forwarded-Proto $scheme;\n"
++            "        proxy_set_header X-Forwarded-For $remote_addr;\n"
++            '        proxy_set_header X-MCP-Base-Path "";\n'
++            '        proxy_set_header Cookie "";\n'
++            "        client_max_body_size 4m;\n"
++            "        include /etc/kvmd/nginx/loc-nobuffering.conf;\n"
++            "        proxy_read_timeout 3600s;\n"
++            "    }"
++        )
++
++    loc_text = "\n\n".join(loc_blocks)
++
++    return (
++        f"server {{\n"
++        f"    listen 0.0.0.0:{port} ssl;\n"
++        f"{ipv6_line}"
++        "    http2 on;\n"
++        "    include /etc/kvmd/nginx/ssl.conf;\n\n"
++        f"{loc_text}\n"
++        "}\n"
++    )
++
++
++def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
++    """Parse CLI arguments for kvmd-mcp-mkconf."""
++    parser = argparse.ArgumentParser(
++        prog="kvmd-mcp-mkconf",
++        description="Generate IPv6-safe nginx configuration for PiKVM MCP dedicated port",
++    )
++    parser.add_argument(
++        "--output",
++        "-o",
++        required=True,
++        help="Target output configuration path (e.g. /run/kvmd-mcp/mcp-server.http.conf)",
++    )
++    parser.add_argument(
++        "--port",
++        "-p",
++        type=int,
++        default=8443,
++        help="Dedicated HTTPS port (default: 8443)",
++    )
++    parser.add_argument(
++        "--disable",
++        action="store_true",
++        help="Disable dedicated HTTPS port configuration",
++    )
++    parser.add_argument(
++        "--force-ipv6",
++        action="store_true",
++        help="Force IPv6 listen directive regardless of bind check",
++    )
++    parser.add_argument(
++        "--no-ipv6",
++        action="store_true",
++        help="Omit IPv6 listen directive regardless of bind check",
++    )
++    parser.add_argument(
++        "--mcp-unix",
++        default="/run/kvmd-mcp/mcp.sock",
++        help="Path to mcp.sock Unix domain socket",
++    )
++    return parser.parse_args(argv)
++
++
++def main(argv: list[str] | None = None) -> None:
++    """CLI entrypoint for kvmd-mcp-mkconf."""
++    args = parse_args(argv)
++
++    if args.no_ipv6:
++        ipv6 = False
++    elif args.force_ipv6:
++        ipv6 = True
++    else:
++        ipv6 = is_ipv6_supported()
++
++    content = generate_nginx_conf(
++        port=args.port,
++        ipv6=ipv6,
++        disabled=args.disable,
++        mcp_sock_path=args.mcp_unix,
++    )
++
++    out_path = Path(args.output)
++    out_path.parent.mkdir(parents=True, exist_ok=True)
++    out_path.write_text(content, encoding="utf-8")
++
++
++if __name__ == "__main__":
++    main(sys.argv[1:])
+diff --git a/kvmd_mcp/server.py b/kvmd_mcp/server.py
+new file mode 100644
+index 0000000..777bf9f
+--- /dev/null
++++ b/kvmd_mcp/server.py
+@@ -0,0 +1,312 @@
++"""Dual-socket server entrypoint for the PiKVM Model Context Protocol (MCP) daemon."""
++
++from __future__ import annotations
++
++import argparse
++import asyncio
++import logging
++import os
++import signal
++from pathlib import Path
++
++from aiohttp import web
++
++from kvmd_mcp.admin_routes import create_admin_app
++from kvmd_mcp.audit import AuditBus
++from kvmd_mcp.auth_store import AuthStore, FileStorageBackend, PstStorageBackend, StorageBackend
++from kvmd_mcp.config import ServerConfig
++from kvmd_mcp.kvmd_client import KvmdClient
++from kvmd_mcp.logging import setup_logging
++from kvmd_mcp.mcp_protocol import McpProtocolHandler, register_mcp_routes
++from kvmd_mcp.oauth_routes import register_oauth_routes
++
++logger = logging.getLogger("kvmd_mcp.server")
++
++
++def build_public_app(
++    auth: AuthStore,
++    kvmd: KvmdClient,
++    audit: AuditBus,
++    config: ServerConfig,
++    web_root: Path | None = None,
++) -> tuple[web.Application, McpProtocolHandler]:
++    """Build the public MCP aiohttp Application for mcp.sock."""
++    app = web.Application()
++
++    # 1. Register public discovery, OAuth 2.1 routes, and approve static assets
++    register_oauth_routes(app, auth=auth, audit=audit, config=config, web_root=web_root)
++
++    # 2. Register MCP JSON-RPC and SSE streaming protocol endpoints
++    mcp_handler = register_mcp_routes(app, auth=auth, kvmd=kvmd, audit=audit, config=config)
++
++    # Register subpath aliases for /extras/mcp
++    app.router.add_post("/extras/mcp/mcp", mcp_handler.handle_mcp_post)
++    app.router.add_get("/extras/mcp/mcp", mcp_handler.handle_mcp_get)
++    app.router.add_delete("/extras/mcp/mcp", mcp_handler.handle_mcp_delete)
++    app.router.add_get("/extras/mcp/sse", mcp_handler.handle_sse_get)
++    app.router.add_post("/extras/mcp/messages", mcp_handler.handle_messages_post)
++
++    default_root = Path(__file__).resolve().parent.parent / "web" / "extras" / "mcp"
++    effective_web_root = web_root or default_root
++
++    # 3. Content-negotiated root handler (GET Accept: text/html serves Approve UI; else MCP)
++    async def handle_content_negotiated_root(request: web.Request) -> web.StreamResponse:
++        if request.method == "GET":
++            accept = request.headers.get("Accept", "")
++            if "text/html" in accept and "text/event-stream" not in accept:
++                approve_file = effective_web_root / "approve" / "index.html"
++                if approve_file.is_file():
++                    content = approve_file.read_text(encoding="utf-8")
++                    headers = {
++                        "Content-Security-Policy": (
++                            "default-src 'none'; style-src 'self'; script-src 'self'; "
++                            "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none';"
++                        ),
++                        "X-Content-Type-Options": "nosniff",
++                        "Cache-Control": "no-store",
++                    }
++                    return web.Response(
++                        text=content,
++                        content_type="text/html",
++                        charset="utf-8",
++                        headers=headers,
++                    )
++                return web.Response(text="PiKVM MCP Server", content_type="text/plain")
++            return await mcp_handler.handle_mcp_get(request)
++        elif request.method == "POST":
++            return await mcp_handler.handle_mcp_post(request)
++        elif request.method == "DELETE":
++            return await mcp_handler.handle_mcp_delete(request)
++        return web.Response(status=405, text="Method Not Allowed")
++
++    for path in ("/", "/extras/mcp", "/extras/mcp/"):
++        app.router.add_route("GET", path, handle_content_negotiated_root)
++        app.router.add_route("POST", path, handle_content_negotiated_root)
++        app.router.add_route("DELETE", path, handle_content_negotiated_root)
++
++    return app, mcp_handler
++
++
++def build_admin_app(
++    auth: AuthStore,
++    kvmd: KvmdClient,
++    audit: AuditBus,
++    config: ServerConfig,
++    web_root: Path | None = None,
++) -> web.Application:
++    """Build the hardened admin aiohttp Application for admin.sock."""
++    return create_admin_app(auth, kvmd, audit, config, web_root=web_root)
++
++
++def _init_storage_backend(config: ServerConfig) -> StorageBackend:
++    """Initialize persistent storage backend (pst socket if exists, else FileStorageBackend)."""
++    pst_path = Path(config.pst_unix)
++    if pst_path.exists():
++        try:
++            return PstStorageBackend(pst_unix=config.pst_unix)
++        except Exception as e:
++            logger.warning("Failed to initialize PstStorageBackend: %s. Using file backend.", e)
++
++    state_dir = Path(config.state_dir)
++    state_dir.mkdir(parents=True, exist_ok=True)
++    tokens_file = state_dir / "tokens.json"
++    return FileStorageBackend(tokens_file)
++
++
++def _chmod_socket(sock_path: Path) -> None:
++    """Set 0o660 permissions on created Unix domain socket."""
++    try:
++        os.chmod(str(sock_path), 0o660)
++    except OSError as e:
++        logger.warning("Could not set 0o660 on socket %s: %s", sock_path, e)
++
++    # Attempt to set group ownership to kvmd-nginx if available
++    try:
++        import grp
++        gid = grp.getgrnam("kvmd-nginx").gr_gid
++        os.chown(str(sock_path), -1, gid)
++    except (KeyError, PermissionError, OSError):
++        pass
++
++
++class DualSocketServer:
++    """Dual Unix-domain socket server orchestrator for public and admin applications."""
++
++    def __init__(
++        self,
++        config: ServerConfig,
++        web_root: Path | None = None,
++    ) -> None:
++        self.config = config
++        self.web_root = web_root
++        self.audit = AuditBus(maxlen=500)
++        self.storage = _init_storage_backend(config)
++        self.auth = AuthStore(config=config, audit=self.audit, storage=self.storage)
++        self.kvmd = KvmdClient(config=config, audit=self.audit)
++
++        self.public_app, self.mcp_handler = build_public_app(
++            auth=self.auth,
++            kvmd=self.kvmd,
++            audit=self.audit,
++            config=config,
++            web_root=web_root,
++        )
++        self.admin_app = build_admin_app(
++            auth=self.auth,
++            kvmd=self.kvmd,
++            audit=self.audit,
++            config=config,
++            web_root=web_root,
++        )
++
++        self._public_runner: web.AppRunner | None = None
++        self._admin_runner: web.AppRunner | None = None
++        self._public_site: web.UnixSite | None = None
++        self._admin_site: web.UnixSite | None = None
++
++    async def start(self) -> None:
++        """Start both public and admin Unix domain socket listeners."""
++        mcp_sock = Path(self.config.mcp_unix)
++        admin_sock = Path(self.config.admin_unix)
++
++        mcp_sock.parent.mkdir(parents=True, exist_ok=True)
++        admin_sock.parent.mkdir(parents=True, exist_ok=True)
++
++        if mcp_sock.exists():
++            mcp_sock.unlink()
++        if admin_sock.exists():
++            admin_sock.unlink()
++
++        # 1. Public App Runner
++        self._public_runner = web.AppRunner(self.public_app)
++        await self._public_runner.setup()
++        self._public_site = web.UnixSite(self._public_runner, str(mcp_sock))
++        await self._public_site.start()
++        _chmod_socket(mcp_sock)
++        logger.info("Public MCP socket listening at %s (0o660)", mcp_sock)
++
++        # 2. Admin App Runner
++        self._admin_runner = web.AppRunner(self.admin_app)
++        await self._admin_runner.setup()
++        self._admin_site = web.UnixSite(self._admin_runner, str(admin_sock))
++        await self._admin_site.start()
++        _chmod_socket(admin_sock)
++        logger.info("Admin socket listening at %s (0o660)", admin_sock)
++
++    async def stop(self) -> None:
++        """Gracefully stop listeners, close handlers, and remove socket files."""
++        logger.info("Shutting down DualSocketServer...")
++        if self._public_runner is not None:
++            await self._public_runner.cleanup()
++        if self._admin_runner is not None:
++            await self._admin_runner.cleanup()
++
++        await self.mcp_handler.close()
++        await self.kvmd.close()
++
++        mcp_sock = Path(self.config.mcp_unix)
++        admin_sock = Path(self.config.admin_unix)
++        if mcp_sock.exists():
++            try:
++                mcp_sock.unlink()
++            except OSError:
++                pass
++        if admin_sock.exists():
++            try:
++                admin_sock.unlink()
++            except OSError:
++                pass
++        logger.info("DualSocketServer stopped cleanly.")
++
++
++def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
++    """Parse CLI arguments for kvmd-mcp daemon."""
++    parser = argparse.ArgumentParser(
++        prog="kvmd-mcp",
++        description="PiKVM Model Context Protocol (MCP) dual-socket daemon",
++    )
++    parser.add_argument(
++        "--mcp-unix",
++        default="/run/kvmd-mcp/mcp.sock",
++        help="Path to public MCP Unix domain socket",
++    )
++    parser.add_argument(
++        "--admin-unix",
++        default="/run/kvmd-mcp/admin.sock",
++        help="Path to admin Unix domain socket",
++    )
++    parser.add_argument(
++        "--kvmd-unix",
++        default="/run/kvmd/kvmd.sock",
++        help="Path to upstream KVMD Unix domain socket",
++    )
++    parser.add_argument(
++        "--pst-unix",
++        default="/run/kvmd/pst.sock",
++        help="Path to upstream KVMD persistent storage Unix domain socket",
++    )
++    parser.add_argument(
++        "--state-dir",
++        default="/var/lib/kvmd-mcp",
++        help="Directory for local token and persistent state storage",
++    )
++    parser.add_argument(
++        "--web-root",
++        default=None,
++        help="Custom root directory for web static assets",
++    )
++    parser.add_argument(
++        "--dedicated-port",
++        type=int,
++        default=8443,
++        help="Dedicated HTTPS port for MCP agents",
++    )
++    parser.add_argument(
++        "--debug",
++        action="store_true",
++        help="Enable debug logging",
++    )
++    return parser.parse_args(argv)
++
++
++async def _run_async(args: argparse.Namespace) -> None:
++    """Run server daemon main loop with signal handling."""
++    config = ServerConfig(
++        mcp_unix=args.mcp_unix,
++        admin_unix=args.admin_unix,
++        kvmd_unix=args.kvmd_unix,
++        pst_unix=args.pst_unix,
++        state_dir=args.state_dir,
++        dedicated_port=args.dedicated_port,
++    )
++    web_root = Path(args.web_root) if args.web_root else None
++    server = DualSocketServer(config=config, web_root=web_root)
++    await server.start()
++
++    stop_event = asyncio.Event()
++    loop = asyncio.get_running_loop()
++
++    for sig in (signal.SIGINT, signal.SIGTERM):
++        try:
++            loop.add_signal_handler(sig, stop_event.set)
++        except (NotImplementedError, RuntimeError):
++            pass
++
++    try:
++        await stop_event.wait()
++    finally:
++        await server.stop()
++
++
++def main(argv: list[str] | None = None) -> None:
++    """CLI entrypoint for kvmd-mcp daemon."""
++    args = parse_args(argv)
++    setup_logging(level=logging.DEBUG if args.debug else logging.INFO)
++    try:
++        asyncio.run(_run_async(args))
++    except KeyboardInterrupt:
++        pass
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/systemd/kvmd-mcp.service b/systemd/kvmd-mcp.service
+new file mode 100644
+index 0000000..8bc7a3f
+--- /dev/null
++++ b/systemd/kvmd-mcp.service
+@@ -0,0 +1,34 @@
++[Unit]
++Description=PiKVM - Model Context Protocol (MCP) Daemon
++After=network.target kvmd.service kvmd-pst.service
++Wants=kvmd.service kvmd-pst.service
++
++[Service]
++User=kvmd-mcp
++Group=kvmd-nginx
++SupplementaryGroups=kvmd kvmd-selfauth kvmd-pst
++Type=simple
++Restart=always
++RestartSec=3
++RuntimeDirectory=kvmd-mcp
++RuntimeDirectoryMode=0750
++StateDirectory=kvmd-mcp
++StateDirectoryMode=0700
++UMask=0007
++NoNewPrivileges=yes
++ProtectSystem=strict
++PrivateTmp=yes
++CapabilityBoundingSet=
++LockPersonality=yes
++RestrictRealtime=yes
++RestrictSUIDSGID=yes
++RestrictNamespaces=yes
++RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
++SystemCallArchitectures=native
++ExecStartPre=-/usr/bin/rm -f /run/kvmd-mcp/mcp.sock /run/kvmd-mcp/admin.sock
++ExecStartPre=/usr/bin/kvmd-mcp-mkconf --output /run/kvmd-mcp/mcp-server.http.conf
++ExecStart=/usr/bin/kvmd-mcp --mcp-unix /run/kvmd-mcp/mcp.sock --admin-unix /run/kvmd-mcp/admin.sock --kvmd-unix /run/kvmd/kvmd.sock --pst-unix /run/kvmd/pst.sock --state-dir /var/lib/kvmd-mcp --web-root /usr/share/kvmd/web
++TimeoutStopSec=5
++
++[Install]
++WantedBy=multi-user.target
+diff --git a/systemd/kvmd-mcp.sysusers b/systemd/kvmd-mcp.sysusers
+new file mode 100644
+index 0000000..d10dadd
+--- /dev/null
++++ b/systemd/kvmd-mcp.sysusers
+@@ -0,0 +1,7 @@
++g kvmd-mcp - -
++u kvmd-mcp - "PiKVM - Model Context Protocol Daemon" /var/lib/kvmd-mcp
++m kvmd-mcp kvmd
++m kvmd-mcp kvmd-selfauth
++m kvmd-mcp kvmd-pst
++m kvmd-mcp kvmd-nginx
++m kvmd-nginx kvmd-mcp
+diff --git a/tests/test_server_and_packaging.py b/tests/test_server_and_packaging.py
+new file mode 100644
+index 0000000..1746c14
+--- /dev/null
++++ b/tests/test_server_and_packaging.py
+@@ -0,0 +1,244 @@
++"""Unit, security, and packaging tests for dual-socket server, mkconf, nginx, and Arch packaging."""
++
++from __future__ import annotations
++
++import os
++import re
++import stat
++import subprocess
++import zipfile
++from pathlib import Path
++
++import aiohttp
++import pytest
++
++from kvmd_mcp.config import ServerConfig
++from kvmd_mcp.mkconf import generate_nginx_conf
++from kvmd_mcp.mkconf import main as mkconf_main
++from kvmd_mcp.server import DualSocketServer
++
++
++@pytest.fixture
++async def running_dual_server(tmp_path: Path):
++    """Fixture providing a running DualSocketServer instance bound to temporary Unix sockets."""
++    mcp_sock = tmp_path / "mcp.sock"
++    admin_sock = tmp_path / "admin.sock"
++    kvmd_sock = tmp_path / "kvmd.sock"
++    pst_sock = tmp_path / "pst.sock"
++    state_dir = tmp_path / "state"
++    state_dir.mkdir(parents=True, exist_ok=True)
++
++    config = ServerConfig(
++        mcp_unix=str(mcp_sock),
++        admin_unix=str(admin_sock),
++        kvmd_unix=str(kvmd_sock),
++        pst_unix=str(pst_sock),
++        state_dir=str(state_dir),
++        dedicated_port=8443,
++    )
++
++    repo_root = Path(__file__).resolve().parent.parent
++    web_root = repo_root / "web" / "extras" / "mcp"
++
++    server = DualSocketServer(config=config, web_root=web_root)
++    await server.start()
++
++    yield {
++        "server": server,
++        "mcp_sock": mcp_sock,
++        "admin_sock": admin_sock,
++        "config": config,
++    }
++
++    await server.stop()
++
++
++@pytest.mark.asyncio
++async def test_positive_dual_socket_boot_and_content_negotiation(
++    running_dual_server: dict[str, object],
++    tmp_path: Path,
++) -> None:
++    """Verify dual Unix domain sockets start with 0o660 permissions and content-negotiated /."""
++    mcp_sock = Path(str(running_dual_server["mcp_sock"]))
++    admin_sock = Path(str(running_dual_server["admin_sock"]))
++
++    # 1. Verify 0o660 socket permissions
++    assert mcp_sock.exists()
++    assert admin_sock.exists()
++    mcp_mode = stat.S_IMODE(os.stat(mcp_sock).st_mode)
++    admin_mode = stat.S_IMODE(os.stat(admin_sock).st_mode)
++    assert mcp_mode == 0o660
++    assert admin_mode == 0o660
++
++    # 2. Query mcp.sock with aiohttp.UnixConnector
++    connector = aiohttp.UnixConnector(path=str(mcp_sock))
++    async with aiohttp.ClientSession(connector=connector) as session:
++        # GET / with Accept: text/html returns Approval UI HTML
++        async with session.get(
++            "http://localhost/", headers={"Accept": "text/html", "Host": "localhost"}
++        ) as resp:
++            assert resp.status == 200
++            assert "text/html" in resp.headers.get("Content-Type", "")
++            body = await resp.text()
++            assert "PiKVM" in body
++            assert "approval-code" in body or "code" in body.lower()
++
++        # POST / with JSON dispatches to MCP (401 WWW-Authenticate)
++        async with session.post(
++            "http://localhost/",
++            headers={"Host": "localhost"},
++            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
++        ) as resp:
++            assert resp.status == 401
++            assert "WWW-Authenticate" in resp.headers
++            assert "Bearer" in resp.headers["WWW-Authenticate"]
++
++        # GET / with Accept: text/event-stream dispatches to MCP SSE stream (401 Unauthorized)
++        async with session.get(
++            "http://localhost/",
++            headers={"Accept": "text/event-stream", "Host": "localhost"},
++        ) as resp:
++            assert resp.status == 401
++            assert "WWW-Authenticate" in resp.headers
++
++    # 3. Test mkconf dual-stack generation
++    conf_ipv6 = generate_nginx_conf(port=8443, ipv6=True, disabled=False)
++    assert "listen 0.0.0.0:8443 ssl;" in conf_ipv6
++    assert "listen [::]:8443 ssl;" in conf_ipv6
++    assert "location / {" in conf_ipv6
++    assert "location /mcp {" in conf_ipv6
++
++    conf_no_ipv6 = generate_nginx_conf(port=8443, ipv6=False, disabled=False)
++    assert "listen 0.0.0.0:8443 ssl;" in conf_no_ipv6
++    assert "listen [::]" not in conf_no_ipv6
++
++    conf_disabled = generate_nginx_conf(disabled=True)
++    assert "disabled" in conf_disabled
++    assert "server {" not in conf_disabled
++
++    # Test CLI execution
++    out_file = tmp_path / "test-nginx.conf"
++    mkconf_main(["--output", str(out_file), "--port", "9443", "--no-ipv6"])
++    assert out_file.exists()
++    out_text = out_file.read_text(encoding="utf-8")
++    assert "listen 0.0.0.0:9443 ssl;" in out_text
++    assert "listen [::]" not in out_text
++
++
++@pytest.mark.asyncio
++async def test_negative_security_socket_isolation_and_nginx_rules(
++    running_dual_server: dict[str, object],
++) -> None:
++    """Verify admin routes are absent on mcp.sock and validate nginx.ctx-server.conf security."""
++    mcp_sock = Path(str(running_dual_server["mcp_sock"]))
++
++    # 1. Admin endpoints must return 404 on mcp.sock
++    connector = aiohttp.UnixConnector(path=str(mcp_sock))
++    async with aiohttp.ClientSession(connector=connector) as session:
++        async with session.get("http://localhost/status", headers={"Host": "localhost"}) as resp:
++            assert resp.status == 404
++
++        async with session.post(
++            "http://localhost/tokens/bearer", headers={"Host": "localhost"}
++        ) as resp:
++            assert resp.status == 404
++
++        async with session.get(
++            "http://localhost/audit/logs", headers={"Host": "localhost"}
++        ) as resp:
++            assert resp.status == 404
++
++    # 2. Inspect extras/mcp/nginx.ctx-server.conf for security invariants
++    repo_root = Path(__file__).resolve().parent.parent
++    nginx_conf_path = repo_root / "extras" / "mcp" / "nginx.ctx-server.conf"
++    assert nginx_conf_path.is_file()
++
++    content = nginx_conf_path.read_text(encoding="utf-8")
++
++    # Parse all location definitions: location <path> { ... }
++    location_regex = re.compile(r"location\s+([^{\s]+)\s*\{([^}]*)\}", re.DOTALL)
++    matches = location_regex.findall(content)
++    assert len(matches) > 0, "No location directives found in nginx.ctx-server.conf"
++
++    public_locations = [
++        "/extras/mcp/.well-known/",
++        "/extras/mcp/llms.txt",
++        "/extras/mcp/oauth/",
++        "/extras/mcp/approve",
++        "/extras/mcp/mcp",
++        "/extras/mcp",
++    ]
++
++    for loc_path, loc_body in matches:
++        # Rule 1: Every location MUST start with /extras/mcp (zero root / locations on port 443)
++        assert loc_path.startswith(
++            "/extras/mcp"
++        ), f"Location {loc_path} violates Rule 1 (does not start with /extras/mcp)"
++
++        # Rule 4: Public locations must strip Basic Auth
++        if loc_path in public_locations:
++            assert (
++                "auth_request off;" in loc_body
++            ), f"Public location {loc_path} missing auth_request off;"
++            assert (
++                "auth_basic off;" in loc_body
++            ), f"Public location {loc_path} missing auth_basic off;"
++
++        # Admin locations must NOT strip Basic Auth
++        if "/admin/" in loc_path:
++            assert (
++                "auth_request off;" not in loc_body
++            ), f"Admin location {loc_path} unexpectedly has auth_request off;"
++
++
++def test_boundary_wheel_contents_and_shell_syntax() -> None:
++    """Verify clean wheel contents (no tests/ or test stubs) and shell script syntax."""
++    repo_root = Path(__file__).resolve().parent.parent
++
++    # 1. Build wheel using uv build --wheel
++    build_res = subprocess.run(
++        ["uv", "build", "--wheel"],
++        cwd=repo_root,
++        capture_output=True,
++        text=True,
++    )
++    assert build_res.returncode == 0, f"uv build failed: {build_res.stderr}"
++
++    # Locate generated wheel in dist/
++    dist_dir = repo_root / "dist"
++    wheels = list(dist_dir.glob("*.whl"))
++    assert len(wheels) > 0, "No wheel files found in dist/"
++    latest_wheel = sorted(wheels, key=os.path.getmtime)[-1]
++
++    with zipfile.ZipFile(latest_wheel, "r") as zf:
++        namelist = zf.namelist()
++        # Assert tests/ and pikvm_share_stub are excluded from the wheel
++        for name in namelist:
++            assert not name.startswith("tests/"), f"Found forbidden test file in wheel: {name}"
++            assert (
++                "pikvm_share_stub" not in name
++            ), f"Found forbidden test stub in wheel: {name}"
++
++        # Assert core module files are included
++        assert any(
++            name.startswith("kvmd_mcp/server.py") for name in namelist
++        ), "server.py missing from wheel"
++        assert any(
++            name.startswith("kvmd_mcp/mkconf.py") for name in namelist
++        ), "mkconf.py missing from wheel"
++
++    # 2. Shell syntax validation (bash -n)
++    scripts = [
++        repo_root / "install.sh",
++        repo_root / "uninstall.sh",
++        repo_root / "kvmd-mcp-thirdparty.install",
++        repo_root / "PKGBUILD",
++    ]
++    for script in scripts:
++        assert script.is_file(), f"Script {script} not found"
++        proc = subprocess.run(
++            ["bash", "-n", str(script)],
++            capture_output=True,
++            text=True,
++        )
++        assert proc.returncode == 0, f"bash -n failed on {script.name}: {proc.stderr}"
+diff --git a/uninstall.sh b/uninstall.sh
+new file mode 100755
+index 0000000..a3e3d60
+--- /dev/null
++++ b/uninstall.sh
+@@ -0,0 +1,25 @@
++#!/bin/bash
++# Uninstall PiKVM Model Context Protocol Plugin (kvmd-mcp-thirdparty)
++set -euo pipefail
++
++if command -v rw >/dev/null 2>&1; then
++    rw
++    trap 'ro || true' EXIT
++fi
++
++systemctl disable --now kvmd-mcp.service 2>/dev/null || true
++rm -f /usr/lib/systemd/system/kvmd-mcp.service
++rm -f /usr/lib/sysusers.d/kvmd-mcp.conf
++rm -f /usr/bin/kvmd-mcp /usr/bin/kvmd-mcp-mkconf
++rm -rf /usr/lib/python*/site-packages/kvmd_mcp*
++rm -rf /usr/share/kvmd/extras/mcp
++rm -rf /usr/share/kvmd/web/extras/mcp
++rm -rf /run/kvmd-mcp
++systemctl daemon-reload
++
++if [ -x /usr/bin/kvmd-nginx-mkconf ]; then
++    /usr/bin/kvmd-nginx-mkconf /etc/kvmd/nginx/nginx.conf.mako /run/kvmd/nginx.conf || true
++fi
++systemctl restart kvmd-nginx.service || true
++
++echo "[+] PiKVM MCP Plugin removed (persisted state in /var/lib/kvmd-mcp was preserved)."

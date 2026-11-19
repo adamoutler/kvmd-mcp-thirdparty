@@ -1,0 +1,103 @@
+=== make check ===
+uv run ruff check kvmd_mcp tests
+All checks passed!
+uv run mypy --strict kvmd_mcp
+Success: no issues found in 15 source files
+=== uv build --wheel ===
+Building wheel...
+/home/adamoutler/.cache/uv/builds-v0/.tmpyIiTk8/lib/python3.13/site-packages/setuptools/config/_apply_pyprojecttoml.py:82: SetuptoolsDeprecationWarning: `project.license` as a TOML table is deprecated
+!!
+
+        ********************************************************************************
+        Please use a simple string containing a SPDX expression for `project.license`. You can also use `project.license-files`. (Both options available on setuptools>=77.0.0).
+
+        By 2027-Feb-18, you need to update your project and remove deprecated calls
+        or your builds will no longer be supported.
+
+        See https://packaging.python.org/en/latest/guides/writing-pyproject-toml/#license for details.
+        ********************************************************************************
+
+!!
+  corresp(dist, value, root_dir)
+running egg_info
+writing kvmd_mcp_thirdparty.egg-info/PKG-INFO
+writing dependency_links to kvmd_mcp_thirdparty.egg-info/dependency_links.txt
+writing entry points to kvmd_mcp_thirdparty.egg-info/entry_points.txt
+writing requirements to kvmd_mcp_thirdparty.egg-info/requires.txt
+writing top-level names to kvmd_mcp_thirdparty.egg-info/top_level.txt
+reading manifest file 'kvmd_mcp_thirdparty.egg-info/SOURCES.txt'
+writing manifest file 'kvmd_mcp_thirdparty.egg-info/SOURCES.txt'
+/home/adamoutler/.cache/uv/builds-v0/.tmpyIiTk8/lib/python3.13/site-packages/setuptools/config/_apply_pyprojecttoml.py:82: SetuptoolsDeprecationWarning: `project.license` as a TOML table is deprecated
+!!
+
+        ********************************************************************************
+        Please use a simple string containing a SPDX expression for `project.license`. You can also use `project.license-files`. (Both options available on setuptools>=77.0.0).
+
+        By 2027-Feb-18, you need to update your project and remove deprecated calls
+        or your builds will no longer be supported.
+
+        See https://packaging.python.org/en/latest/guides/writing-pyproject-toml/#license for details.
+        ********************************************************************************
+
+!!
+  corresp(dist, value, root_dir)
+running bdist_wheel
+running build
+running build_py
+running egg_info
+writing kvmd_mcp_thirdparty.egg-info/PKG-INFO
+writing dependency_links to kvmd_mcp_thirdparty.egg-info/dependency_links.txt
+writing entry points to kvmd_mcp_thirdparty.egg-info/entry_points.txt
+writing requirements to kvmd_mcp_thirdparty.egg-info/requires.txt
+writing top-level names to kvmd_mcp_thirdparty.egg-info/top_level.txt
+reading manifest file 'kvmd_mcp_thirdparty.egg-info/SOURCES.txt'
+writing manifest file 'kvmd_mcp_thirdparty.egg-info/SOURCES.txt'
+installing to build/bdist.linux-x86_64/wheel
+running install
+running install_lib
+creating build/bdist.linux-x86_64/wheel
+creating build/bdist.linux-x86_64/wheel/kvmd_mcp
+copying build/lib/kvmd_mcp/llms_txt.py -> build/bdist.linux-x86_64/wheel/./kvmd_mcp
+copying build/lib/kvmd_mcp/server.py -> build/bdist.linux-x86_64/wheel/./kvmd_mcp
+copying build/lib/kvmd_mcp/auth_store.py -> build/bdist.linux-x86_64/wheel/./kvmd_mcp
+copying build/lib/kvmd_mcp/scopes.py -> build/bdist.linux-x86_64/wheel/./kvmd_mcp
+copying build/lib/kvmd_mcp/mcp_protocol.py -> build/bdist.linux-x86_64/wheel/./kvmd_mcp
+copying build/lib/kvmd_mcp/admin_routes.py -> build/bdist.linux-x86_64/wheel/./kvmd_mcp
+copying build/lib/kvmd_mcp/errors.py -> build/bdist.linux-x86_64/wheel/./kvmd_mcp
+copying build/lib/kvmd_mcp/__init__.py -> build/bdist.linux-x86_64/wheel/./kvmd_mcp
+copying build/lib/kvmd_mcp/logging.py -> build/bdist.linux-x86_64/wheel/./kvmd_mcp
+copying build/lib/kvmd_mcp/mkconf.py -> build/bdist.linux-x86_64/wheel/./kvmd_mcp
+copying build/lib/kvmd_mcp/kvmd_client.py -> build/bdist.linux-x86_64/wheel/./kvmd_mcp
+copying build/lib/kvmd_mcp/tools.py -> build/bdist.linux-x86_64/wheel/./kvmd_mcp
+copying build/lib/kvmd_mcp/config.py -> build/bdist.linux-x86_64/wheel/./kvmd_mcp
+copying build/lib/kvmd_mcp/audit.py -> build/bdist.linux-x86_64/wheel/./kvmd_mcp
+copying build/lib/kvmd_mcp/oauth_routes.py -> build/bdist.linux-x86_64/wheel/./kvmd_mcp
+running install_egg_info
+Copying kvmd_mcp_thirdparty.egg-info to build/bdist.linux-x86_64/wheel/./kvmd_mcp_thirdparty-0.1.0-py3.13.egg-info
+running install_scripts
+creating build/bdist.linux-x86_64/wheel/kvmd_mcp_thirdparty-0.1.0.dist-info/WHEEL
+creating '/home/adamoutler/MeatloafBot/active-projects/kvmd-mcp-thirdparty/dist/.tmp-f6ij0r2e/kvmd_mcp_thirdparty-0.1.0-py3-none-any.whl' and adding 'build/bdist.linux-x86_64/wheel' to it
+adding 'kvmd_mcp/__init__.py'
+adding 'kvmd_mcp/admin_routes.py'
+adding 'kvmd_mcp/audit.py'
+adding 'kvmd_mcp/auth_store.py'
+adding 'kvmd_mcp/config.py'
+adding 'kvmd_mcp/errors.py'
+adding 'kvmd_mcp/kvmd_client.py'
+adding 'kvmd_mcp/llms_txt.py'
+adding 'kvmd_mcp/logging.py'
+adding 'kvmd_mcp/mcp_protocol.py'
+adding 'kvmd_mcp/mkconf.py'
+adding 'kvmd_mcp/oauth_routes.py'
+adding 'kvmd_mcp/scopes.py'
+adding 'kvmd_mcp/server.py'
+adding 'kvmd_mcp/tools.py'
+adding 'kvmd_mcp_thirdparty-0.1.0.dist-info/METADATA'
+adding 'kvmd_mcp_thirdparty-0.1.0.dist-info/WHEEL'
+adding 'kvmd_mcp_thirdparty-0.1.0.dist-info/entry_points.txt'
+adding 'kvmd_mcp_thirdparty-0.1.0.dist-info/top_level.txt'
+adding 'kvmd_mcp_thirdparty-0.1.0.dist-info/RECORD'
+removing build/bdist.linux-x86_64/wheel
+Successfully built dist/kvmd_mcp_thirdparty-0.1.0-py3-none-any.whl
+=== bash -n checks ===
+All checks passed successfully!

@@ -1,0 +1,150 @@
+commit 607175dc81a3a5c915c457d09783966d584f67be
+Author: Adam Outler <adamoutler@gmail.com>
+Date:   Thu Nov 19 14:33:21 2026 -0500
+
+    feat(packages): add kvmd-mcp-thirdparty package files
+---
+ packages/kvmd-mcp-thirdparty/PKGBUILD              | 55 ++++++++++++++++++++
+ .../kvmd-mcp-thirdparty.install                    | 60 ++++++++++++++++++++++
+ packages/kvmd-mcp-thirdparty/update.mk             |  6 +++
+ 3 files changed, 121 insertions(+)
+
+diff --git a/packages/kvmd-mcp-thirdparty/PKGBUILD b/packages/kvmd-mcp-thirdparty/PKGBUILD
+new file mode 100644
+index 0000000..1026afb
+--- /dev/null
++++ b/packages/kvmd-mcp-thirdparty/PKGBUILD
+@@ -0,0 +1,55 @@
++# Maintainer: Adam Outler <adamoutler@gmail.com>
++
++pkgname=kvmd-mcp-thirdparty
++pkgver=0.1.0
++pkgrel=1
++pkgdesc="PiKVM - Model Context Protocol (MCP) Server (third-party)"
++url="https://github.com/adamoutler/kvmd-mcp-thirdparty"
++license=(GPL-3.0-or-later)
++arch=(any)
++depends=(
++	"python>=3.14"
++	"python<3.15"
++	kvmd
++	python-aiohttp
++	python-pillow
++)
++makedepends=(
++	python-build
++	python-installer
++	python-wheel
++	python-setuptools
++)
++install=$pkgname.install
++source=(
++	"$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz"
++	"$pkgname.install"
++)
++md5sums=(
++	SKIP
++	SKIP
++)
++
++build() {
++	cd "$srcdir/$pkgname-$pkgver"
++	python -m build --wheel --no-isolation
++}
++
++package() {
++	cd "$srcdir/$pkgname-$pkgver"
++	python -m installer --destdir="$pkgdir" dist/*.whl
++
++	install -Dm644 systemd/kvmd-mcp.service "$pkgdir/usr/lib/systemd/system/kvmd-mcp.service"
++	install -Dm644 systemd/kvmd-mcp.sysusers "$pkgdir/usr/lib/sysusers.d/kvmd-mcp.conf"
++
++	install -dm755 "$pkgdir/usr/share/kvmd/extras/mcp"
++	install -Dm644 extras/mcp/manifest.yaml extras/mcp/nginx.ctx-http.conf extras/mcp/nginx.ctx-server.conf "$pkgdir/usr/share/kvmd/extras/mcp/"
++
++	install -dm755 "$pkgdir/usr/share/kvmd/web/extras/mcp/admin"
++	install -Dm644 web/extras/mcp/admin/index.html web/extras/mcp/admin/mcp.css web/extras/mcp/admin/mcp.js web/extras/mcp/admin/mcp.svg "$pkgdir/usr/share/kvmd/web/extras/mcp/admin/"
++
++	install -dm755 "$pkgdir/usr/share/kvmd/web/extras/mcp/approve"
++	install -Dm644 web/extras/mcp/approve/index.html web/extras/mcp/approve/approve.css web/extras/mcp/approve/approve.js "$pkgdir/usr/share/kvmd/web/extras/mcp/approve/"
++
++	install -dm700 "$pkgdir/var/lib/kvmd-mcp"
++}
+diff --git a/packages/kvmd-mcp-thirdparty/kvmd-mcp-thirdparty.install b/packages/kvmd-mcp-thirdparty/kvmd-mcp-thirdparty.install
+new file mode 100644
+index 0000000..71dbdd9
+--- /dev/null
++++ b/packages/kvmd-mcp-thirdparty/kvmd-mcp-thirdparty.install
+@@ -0,0 +1,60 @@
++# shellcheck disable=SC2148
++
++post_install() {
++	post_upgrade "$1" ""
++}
++
++post_upgrade() {
++	echo "==> Setting up systemd-sysusers for kvmd-mcp ..."
++	systemd-sysusers kvmd-mcp.conf 2>/dev/null || true
++
++	echo "==> Ensuring KVMD-MCP state directory permissions ..."
++	if [ -d /var/lib/kvmd-mcp ]; then
++		chown kvmd-mcp:kvmd-mcp /var/lib/kvmd-mcp || true
++		chmod 700 /var/lib/kvmd-mcp || true
++	fi
++
++	rm -f /run/kvmd-mcp/mcp.sock /run/kvmd-mcp/admin.sock 2>/dev/null || true
++
++	if [ -d /run/systemd/system ]; then
++		echo "==> Reloading systemd daemon ..."
++		systemctl daemon-reload || true
++
++		# Restart kvmd.service so AuthManager.__load_usc_uids() picks up kvmd-mcp group
++		if systemctl is-active --quiet kvmd.service; then
++			echo "==> Restarting kvmd.service for group membership reload ..."
++			systemctl restart kvmd.service || true
++		fi
++
++		echo "==> Enabling and starting kvmd-mcp.service ..."
++		systemctl enable kvmd-mcp.service 2>/dev/null || true
++		systemctl restart kvmd-mcp.service || true
++
++		if systemctl is-active --quiet kvmd-nginx.service; then
++			echo "==> Reloading kvmd-nginx.service to load /extras/mcp ..."
++			if [ -x /usr/bin/kvmd-nginx-mkconf ]; then
++				/usr/bin/kvmd-nginx-mkconf /etc/kvmd/nginx/nginx.conf.mako /run/kvmd/nginx.conf || true
++			fi
++			systemctl reload-or-restart kvmd-nginx.service || true
++		fi
++	fi
++}
++
++pre_remove() {
++	if [ -d /run/systemd/system ]; then
++		systemctl disable --now kvmd-mcp.service 2>/dev/null || true
++	fi
++	rm -f /run/kvmd-mcp/mcp.sock /run/kvmd-mcp/admin.sock 2>/dev/null || true
++}
++
++post_remove() {
++	if [ -d /run/systemd/system ]; then
++		systemctl daemon-reload || true
++		if systemctl is-active --quiet kvmd-nginx.service; then
++			if [ -x /usr/bin/kvmd-nginx-mkconf ]; then
++				/usr/bin/kvmd-nginx-mkconf /etc/kvmd/nginx/nginx.conf.mako /run/kvmd/nginx.conf || true
++			fi
++			systemctl reload-or-restart kvmd-nginx.service || true
++		fi
++	fi
++}
+diff --git a/packages/kvmd-mcp-thirdparty/update.mk b/packages/kvmd-mcp-thirdparty/update.mk
+new file mode 100644
+index 0000000..9b89ad7
+--- /dev/null
++++ b/packages/kvmd-mcp-thirdparty/update.mk
+@@ -0,0 +1,6 @@
++all:
++	true
++
++update:
++	curl -s https://raw.githubusercontent.com/adamoutler/kvmd-mcp-thirdparty/main/PKGBUILD > PKGBUILD
++	curl -s https://raw.githubusercontent.com/adamoutler/kvmd-mcp-thirdparty/main/kvmd-mcp-thirdparty.install > kvmd-mcp-thirdparty.install

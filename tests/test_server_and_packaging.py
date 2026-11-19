@@ -101,6 +101,28 @@ async def test_positive_dual_socket_boot_and_content_negotiation(
             assert resp.status == 401
             assert "WWW-Authenticate" in resp.headers
 
+        # Unstripped /extras/mcp routes also return 200 OK on mcp.sock
+        async with session.get(
+            "http://localhost/extras/mcp/llms.txt", headers={"Host": "localhost"}
+        ) as resp:
+            assert resp.status == 200
+            assert "PiKVM" in (await resp.text())
+
+        async with session.get(
+            "http://localhost/extras/mcp/.well-known/oauth-protected-resource",
+            headers={"Host": "localhost"},
+        ) as resp:
+            assert resp.status == 200
+            meta = await resp.json()
+            assert "resource" in meta
+
+        async with session.get(
+            "http://localhost/extras/mcp/approve",
+            headers={"Accept": "text/html", "Host": "localhost"},
+        ) as resp:
+            assert resp.status == 200
+            assert "text/html" in resp.headers.get("Content-Type", "")
+
     # 3. Test mkconf dual-stack generation
     conf_ipv6 = generate_nginx_conf(port=8443, ipv6=True, disabled=False)
     assert "listen 0.0.0.0:8443 ssl;" in conf_ipv6

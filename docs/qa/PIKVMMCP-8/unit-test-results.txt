@@ -1,0 +1,21 @@
+============================= test session starts ==============================
+platform linux -- Python 3.13.0, pytest-9.2.0, pluggy-1.7.0 -- /home/adamoutler/MeatloafBot/active-projects/kvmd-mcp-thirdparty/.venv/bin/python
+cachedir: .pytest_cache
+rootdir: /home/adamoutler/MeatloafBot/active-projects/kvmd-mcp-thirdparty
+configfile: pyproject.toml
+plugins: cov-7.1.0, asyncio-1.5.0, aiohttp-1.1.1
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collecting ... collected 10 items
+
+tests/test_ci_and_package_pipeline.py::test_positive_ci_workflow_schema_and_jobs PASSED [ 10%]
+tests/test_ci_and_package_pipeline.py::test_positive_run_build_and_verify_package_script PASSED [ 20%]
+tests/test_ci_and_package_pipeline.py::test_negative_security_no_test_leakage_in_packages PASSED [ 30%]
+tests/test_ci_and_package_pipeline.py::test_boundary_pkgbuild_parity_with_pikvm_packages PASSED [ 40%]
+tests/test_ci_and_package_pipeline.py::test_coverage_booster_all_canonical_tool_handlers PASSED [ 50%]
+tests/test_ci_and_package_pipeline.py::test_coverage_booster_server_and_mkconf_cli_args PASSED [ 60%]
+tests/test_ci_and_package_pipeline.py::test_coverage_booster_kvmd_client_methods PASSED [ 70%]
+tests/test_ci_and_package_pipeline.py::test_coverage_booster_auth_store_methods PASSED [ 80%]
+tests/test_ci_and_package_pipeline.py::test_coverage_booster_server_internal_helpers PASSED [ 90%]
+tests/test_ci_and_package_pipeline.py::test_coverage_booster_admin_request_approval_flow PASSED [100%]
+
+============================== 10 passed in 1.88s ==============================

@@ -1,0 +1,8 @@
+078e8d32392affdb777a4669ddd6949066d4136afdf804887d8c8d4bebd883a3  .github/workflows/ci.yml
+f2522e59bcd547f9bec7c5a570d49339a414a03b844a901a1d5d5245730fd7bf  scripts/build_and_verify_package.sh
+805b44bfe5dd699ee6629a46665e483e3a543b9abdc0f653de69e192397a7fe9  tests/test_ci_and_package_pipeline.py
+
+   91 .github/workflows/ci.yml
+  125 scripts/build_and_verify_package.sh
+  461 tests/test_ci_and_package_pipeline.py
+  677 total

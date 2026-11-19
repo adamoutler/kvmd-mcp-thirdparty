@@ -1,0 +1,16 @@
+f667d9aa1b43d71de69c117e568fe83ed7764888c3f837679e260400d701c76d  kvmd_mcp/llms_txt.py
+1affb1f29ad4a38e839f93f1735731b55802ab97c48c4ba35f0ef9f3edddf7bf  kvmd_mcp/oauth_routes.py
+8c7114013d1f983ae0f0270f055dda98bfd811381a69f2eb24d0bcda7ad0bdb9  kvmd_mcp/auth_store.py
+623bbc5a92ed6e85feeb947c5901737ef7bcb5be67adfaa506394e5ef1f40f84  web/extras/mcp/approve/index.html
+d290cbbc5d660d0951a6b376ba2b2e79e5b510187ebb83c9ea8b9a26afb106eb  web/extras/mcp/approve/approve.css
+fbcf258bf563d5dc97768a9f6f8b91d867942cd15ec825d92175f4c570f6f505  web/extras/mcp/approve/approve.js
+a1017d91a35c15c3d8e9d2edc73563b8fceb1cdd861af11ab16a2ca2aafab477  tests/test_oauth_and_approve_ui.py
+---
+   94 kvmd_mcp/llms_txt.py
+  581 kvmd_mcp/oauth_routes.py
+ 1148 kvmd_mcp/auth_store.py
+   71 web/extras/mcp/approve/index.html
+  270 web/extras/mcp/approve/approve.css
+  135 web/extras/mcp/approve/approve.js
+  391 tests/test_oauth_and_approve_ui.py
+ 2690 total

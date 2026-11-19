@@ -1,0 +1,1690 @@
+commit a46e77f46f60cf9aa67a78cd1d9e3215c873ea7a
+Author: Adam Outler <adamoutler@gmail.com>
+Date:   Thu Nov 19 14:03:29 2026 -0500
+
+    feat(oauth): implement llms.txt, discovery, OAuth 2.1 routes, and code-entry UI (PIKVMMCP-5)
+---
+ kvmd_mcp/auth_store.py             |  43 ++-
+ kvmd_mcp/llms_txt.py               |  94 ++++++
+ kvmd_mcp/oauth_routes.py           | 581 +++++++++++++++++++++++++++++++++++++
+ tests/test_oauth_and_approve_ui.py | 391 +++++++++++++++++++++++++
+ web/extras/mcp/approve/approve.css | 270 +++++++++++++++++
+ web/extras/mcp/approve/approve.js  | 135 +++++++++
+ web/extras/mcp/approve/index.html  |  71 +++++
+ 7 files changed, 1572 insertions(+), 13 deletions(-)
+
+diff --git a/kvmd_mcp/auth_store.py b/kvmd_mcp/auth_store.py
+index b4ee71a..c1752d8 100644
+--- a/kvmd_mcp/auth_store.py
++++ b/kvmd_mcp/auth_store.py
+@@ -688,17 +688,13 @@ class AuthStore:
+         self._approval_codes[code_hmac] = record
+         return formatted
+ 
+-    async def redeem_approval_code(
++    def redeem_approval_code_scopes(
+         self,
+         raw_code: str,
+         remote_ip: str,
+-        client_name: str = "",
+-    ) -> str:
+-        """Redeem a Crockford code, enforcing per-IP rate limits and atomic single-use pop."""
+-        # 1. Check per-IP rate limit
++    ) -> tuple[tuple[str, ...], int, str]:
++        """Redeem a Crockford code returning its scopes, ttl_sec, and label."""
+         self._rate_limiter.check_limit(remote_ip, max_failures=5)
+-
+-        # 2. Normalize code
+         try:
+             normalized = normalize_crockford_code(raw_code)
+         except ValidationError:
+@@ -709,29 +705,39 @@ class AuthStore:
+             self._boot_secret, normalized.encode("ascii"), hashlib.sha256
+         ).hexdigest()
+ 
+-        # 3. Atomic single-use pop
+         record = self._approval_codes.pop(code_hmac, None)
+         now = time.time()
+         if record is None or now >= record.expires_at:
+             self._handle_code_failure(remote_ip)
+             raise UnauthorizedError(reason="invalid_code")
+ 
+-        # 4. Mint scoped oat token
++        return record.scopes, record.ttl_sec, record.label
++
++    async def redeem_approval_code(
++        self,
++        raw_code: str,
++        remote_ip: str,
++        client_name: str = "",
++    ) -> str:
++        """Redeem a Crockford code, enforcing per-IP rate limits and atomic single-use pop."""
++        scopes, ttl_sec, code_label = self.redeem_approval_code_scopes(raw_code, remote_ip)
++
+         raw_token = f"{OAT_PREFIX}{secrets.token_urlsafe(32)}"
+         token_hash = hashlib.sha256(raw_token.encode("ascii")).hexdigest()
+         token_id = token_hash[:12]
+         token_prefix = raw_token[:18] + "..."
++        now = time.time()
+         now_iso = datetime.now(timezone.utc).isoformat()
+-        expires_at = (now + record.ttl_sec) if record.ttl_sec > 0 else 0.0
++        expires_at = (now + ttl_sec) if ttl_sec > 0 else 0.0
+ 
+         token_rec = TokenRecord(
+             token_hash=token_hash,
+             token_id=token_id,
+             token_prefix=token_prefix,
+             kind="oauth",
+-            label=record.label or client_name or "Approved Agent",
++            label=code_label or client_name or "Approved Agent",
+             client_id=client_name or "approval-code",
+-            scopes=record.scopes,
++            scopes=scopes,
+             created_at=now_iso,
+             expires_at=expires_at,
+             last_ip=remote_ip,
+@@ -748,7 +754,7 @@ class AuthStore:
+             token_id=token_id,
+             client_label=token_rec.label,
+             remote_ip=remote_ip,
+-            detail={"token_id": token_id, "scopes": list(record.scopes)},
++            detail={"token_id": token_id, "scopes": list(scopes)},
+         )
+         return raw_token
+ 
+@@ -878,6 +884,17 @@ class AuthStore:
+         self._oauth_requests[req_id] = record
+         return record
+ 
++    def get_oauth_request(self, req_id: str) -> OAuthRequestRecord | None:
++        """Get pending OAuth request if not expired."""
++        req = self._oauth_requests.get(req_id)
++        if req is not None and time.time() < req.expires_at:
++            return req
++        return None
++
++    def get_client(self, client_id: str) -> ClientRecord | None:
++        """Get registered OAuth client."""
++        return self._clients.get(client_id)
++
+     def approve_oauth_request(
+         self,
+         req_id: str,
+diff --git a/kvmd_mcp/llms_txt.py b/kvmd_mcp/llms_txt.py
+new file mode 100644
+index 0000000..16d0725
+--- /dev/null
++++ b/kvmd_mcp/llms_txt.py
+@@ -0,0 +1,94 @@
++"""Dynamic agent manual and system capability guide (llms.txt)."""
++
++from __future__ import annotations
++
++from kvmd_mcp.scopes import ALL_SCOPES, SCOPE_CATALOG
++
++
++def generate_llms_txt(origin: str, base_path: str = "") -> str:
++    """Generate dynamic llms.txt documentation customized to public origin and base path."""
++    prefix = f"{origin.rstrip('/')}{base_path.rstrip('/')}"
++
++    scope_rows: list[str] = []
++    for slug in ALL_SCOPES:
++        spec = SCOPE_CATALOG[slug]
++        implies_str = ", ".join(spec.implies) if spec.implies else "None"
++        scope_rows.append(
++            f"| `{slug}` | {spec.title} | {spec.description} | {implies_str} |"
++        )
++    scope_table = "\n".join(scope_rows)
++
++    return f"""# PiKVM Model Context Protocol (MCP) Server
++
++## System Overview
++The PiKVM Model Context Protocol (MCP) daemon provides an interface for AI agents
++to interact with physical computer hardware through PiKVM appliances. Supported
++operations include real-time video streaming, screen OCR, mouse input, keyboard input,
++touch emulation, ATX power switching, virtual media (MSD), GPIO control, and
++HDMI video switching.
++
++## Public Endpoints & Discovery
++- MCP Protocol Endpoint: `{prefix}/mcp`
++- OAuth 2.1 Metadata: `{prefix}/.well-known/oauth-authorization-server`
++- Protected Resource Metadata: `{prefix}/.well-known/oauth-protected-resource`
++- Client Registration (DCR): `{prefix}/oauth/register`
++- Authorization Endpoint: `{prefix}/oauth/authorize`
++- Token Endpoint: `{prefix}/oauth/token`
++- One-Time Code Approval UI: `{prefix}/approve`
++- Agent Device Request Endpoint: `{prefix}/oauth/device`
++- Token Revocation Endpoint: `{prefix}/oauth/revoke`
++
++## Transport Security (TLS)
++PiKVM appliances typically use self-signed TLS certificates out of the box.
++Agents connecting over HTTPS must trust the PiKVM root certificate
++(downloadable at `https://<pikvm-host>/ca.crt`) or provide the CA certificate in
++their HTTP client configuration.
++
++## Authentication Methods
++
++### Flow 1: OAuth 2.1 + PKCE S256 (Interactive Agent)
++1. Register client via `POST {prefix}/oauth/register` with `client_name` and
++   loopback `redirect_uris`.
++2. Direct user to `{prefix}/oauth/authorize` with parameters
++   `client_id=...&response_type=code&code_challenge=...&code_challenge_method=S256`.
++3. The user enters their Crockford Base32 One-Time Approval Code (`XXXX-XXXX-XXXX`)
++   at `{prefix}/approve`.
++4. Exchange issued authorization code for access token via `POST {prefix}/oauth/token`
++   with `code_verifier`.
++
++### Flow 2: Headless Code Exchange & Device Flow
++- **Direct 1-Step Exchange**: If the human operator hands an approval code directly
++  to the agent, exchange it in one step:
++  `POST {prefix}/oauth/token` with
++  `grant_type=urn:pikvm:params:oauth:grant-type:approval_code&code=XXXX-XXXX-XXXX`.
++- **Device Request Flow**: Agent registers a pending login via
++  `POST {prefix}/oauth/device`, displays the verification URL to the human operator,
++  and polls `POST {prefix}/oauth/token` with
++  `grant_type=urn:ietf:params:oauth:grant-type:device_code`.
++
++### Flow 3: Static Bearer Token
++Administrators can mint long-lived or non-expiring Personal Access Tokens
++(`pikvm_mcp_pat_...`) in the Admin Console. Provide via HTTP header:
++`Authorization: Bearer pikvm_mcp_pat_<token>`
++
++## Canonical 12-Scope Capability Registry
++All operations are strictly gated by capability scopes:
++
++| Scope Slug | Title | Description | Implied Scopes |
++| :--- | :--- | :--- | :--- |
++{scope_table}
++
++## Hardware Operational Invariants
++- **Coordinate Scaling**: Mouse and touch coordinates must be scaled from screen
++  pixel dimensions `[0..width-1, 0..height-1]` to the hardware HID range
++  `[-32768, 32767]`.
++- **Keyboard & BIOS Navigation**: Keyboard input uses standard USB HID keycodes.
++  Always release modifier keys cleanly. When navigating BIOS/UEFI menus, insert small
++  delays (50-100ms) between keystrokes to ensure host processing.
++- **Virtual Media (MSD)**: Always disconnect existing virtual media images before
++  mounting a new image or changing drive parameters.
++- **Error & Revocation Handling**: HTTP `401 Unauthorized` indicates missing,
++  expired, or revoked tokens (tracked with 24-hour revocation tombstones).
++  `ScopeDeniedError` indicates the token lacks permission for the requested tool;
++  prompt the user or request wider scopes.
++"""
+diff --git a/kvmd_mcp/oauth_routes.py b/kvmd_mcp/oauth_routes.py
+new file mode 100644
+index 0000000..5e523dc
+--- /dev/null
++++ b/kvmd_mcp/oauth_routes.py
+@@ -0,0 +1,581 @@
++"""OAuth 2.1 authorization server, discovery, and approval routes."""
++
++from __future__ import annotations
++
++import re
++import time
++from pathlib import Path
++
++from aiohttp import web
++
++from kvmd_mcp.audit import AuditBus
++from kvmd_mcp.auth_store import AuthStore
++from kvmd_mcp.config import ServerConfig
++from kvmd_mcp.errors import (
++    RateLimitedError,
++    UnauthorizedError,
++    ValidationError,
++)
++from kvmd_mcp.llms_txt import generate_llms_txt
++from kvmd_mcp.scopes import ALL_SCOPES
++
++# Header validation patterns
++HOST_RE = re.compile(
++    r"^(?:[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)*|(?:\d{1,3}\.){3}\d{1,3}|\[[0-9a-fA-F:]+\])(?::[0-9]{1,5})?$"
++)
++BASE_PATH_RE = re.compile(r"^$|^(?:/[a-zA-Z0-9._-]+)+$")
++
++
++def resolve_public_origin_and_base(request: web.Request) -> tuple[str, str]:
++    """Validate Host, X-Forwarded-Proto, and X-MCP-Base-Path headers.
++
++    Returns (origin, base_path).
++    """
++    raw_host = request.headers.get("Host", "").strip()
++    if not raw_host or not HOST_RE.match(raw_host) or "@" in raw_host or "," in raw_host:
++        raise web.HTTPBadRequest(text="Invalid Host header")
++
++    # X-Forwarded-Proto validation
++    proto = request.headers.get("X-Forwarded-Proto")
++    if proto is not None:
++        proto = proto.strip().lower()
++        if proto not in {"http", "https"}:
++            raise web.HTTPBadRequest(text="Invalid X-Forwarded-Proto header")
++        scheme = proto
++    else:
++        scheme = request.scheme or "http"
++
++    # X-MCP-Base-Path validation
++    raw_base = request.headers.get("X-MCP-Base-Path", "").strip()
++    if raw_base:
++        if (
++            len(raw_base) > 128
++            or not BASE_PATH_RE.match(raw_base)
++            or ".." in raw_base
++            or "//" in raw_base
++            or any(c in raw_base for c in "%?#\r\n")
++        ):
++            raise web.HTTPBadRequest(text="Invalid X-MCP-Base-Path header")
++        base_path = raw_base.rstrip("/")
++    else:
++        base_path = ""
++
++    origin = f"{scheme}://{raw_host}"
++    return origin, base_path
++
++
++def register_oauth_routes(
++    app: web.Application,
++    auth: AuthStore,
++    audit: AuditBus,
++    config: ServerConfig,
++    web_root: Path | None = None,
++) -> None:
++    """Register public discovery, OAuth 2.1, and Code-Entry Approval routes."""
++    root_dir = web_root or (Path(__file__).resolve().parent.parent / "web" / "extras" / "mcp")
++
++    # -------------------------------------------------------------------------
++    # Discovery: /.well-known and /llms.txt
++    # -------------------------------------------------------------------------
++
++    async def handle_llms_txt(request: web.Request) -> web.Response:
++        origin, base_path = resolve_public_origin_and_base(request)
++        content = generate_llms_txt(origin, base_path)
++        return web.Response(
++            text=content,
++            content_type="text/markdown",
++            charset="utf-8",
++            headers={
++                "X-Content-Type-Options": "nosniff",
++                "Cache-Control": "no-store",
++            },
++        )
++
++    async def handle_oauth_authorization_server(request: web.Request) -> web.Response:
++        origin, base_path = resolve_public_origin_and_base(request)
++        prefix = f"{origin}{base_path}"
++        data = {
++            "issuer": prefix,
++            "authorization_endpoint": f"{prefix}/oauth/authorize",
++            "token_endpoint": f"{prefix}/oauth/token",
++            "registration_endpoint": f"{prefix}/oauth/register",
++            "revocation_endpoint": f"{prefix}/oauth/revoke",
++            "device_authorization_endpoint": f"{prefix}/oauth/device",
++            "response_types_supported": ["code"],
++            "grant_types_supported": [
++                "authorization_code",
++                "urn:ietf:params:oauth:grant-type:device_code",
++                "urn:pikvm:params:oauth:grant-type:approval_code",
++            ],
++            "code_challenge_methods_supported": ["S256"],
++            "scopes_supported": list(ALL_SCOPES),
++            "token_endpoint_auth_methods_supported": ["none"],
++        }
++        return web.json_response(data, headers={"Cache-Control": "no-store"})
++
++    async def handle_oauth_protected_resource(request: web.Request) -> web.Response:
++        origin, base_path = resolve_public_origin_and_base(request)
++        prefix = f"{origin}{base_path}"
++        data = {
++            "resource": prefix,
++            "authorization_servers": [prefix],
++            "scopes_supported": list(ALL_SCOPES),
++        }
++        return web.json_response(data, headers={"Cache-Control": "no-store"})
++
++    # -------------------------------------------------------------------------
++    # OAuth 2.1 Dynamic Client Registration (RFC 7591)
++    # -------------------------------------------------------------------------
++
++    async def handle_oauth_register(request: web.Request) -> web.Response:
++        try:
++            body = await request.json()
++        except Exception:
++            return web.json_response(
++                {"error": "invalid_request", "error_description": "JSON body required"},
++                status=400,
++            )
++
++        client_name = str(body.get("client_name", "")).strip()
++        redirect_uris = body.get("redirect_uris", [])
++        if not isinstance(redirect_uris, list):
++            return web.json_response(
++                {
++                    "error": "invalid_redirect_uri",
++                    "error_description": "redirect_uris must be a list",
++                },
++                status=400,
++            )
++
++        try:
++            client = auth.register_client(client_name, [str(u) for u in redirect_uris])
++        except ValidationError as e:
++            return web.json_response(
++                {"error": "invalid_redirect_uri", "error_description": e.message},
++                status=400,
++            )
++
++        return web.json_response(
++            {
++                "client_id": client.client_id,
++                "client_name": client.client_name,
++                "redirect_uris": list(client.redirect_uris),
++                "token_endpoint_auth_method": "none",
++            },
++            status=201,
++        )
++
++    # -------------------------------------------------------------------------
++    # OAuth 2.1 Authorization & Code Approval UI
++    # -------------------------------------------------------------------------
++
++    async def handle_oauth_authorize(request: web.Request) -> web.Response:
++        origin, base_path = resolve_public_origin_and_base(request)
++        q = request.query
++
++        client_id = q.get("client_id", "").strip()
++        redirect_uri = q.get("redirect_uri", "").strip()
++        response_type = q.get("response_type", "").strip()
++        code_challenge = q.get("code_challenge", "").strip()
++        code_challenge_method = q.get("code_challenge_method", "").strip()
++        scopes = [s for s in q.get("scope", "").split() if s]
++        state = q.get("state", "").strip()
++
++        # Direct 400 Bad Request if client or redirect_uri invalid (never open-redirect!)
++        client = auth.get_client(client_id)
++        if client is None:
++            return web.json_response(
++                {"error": "unauthorized_client", "error_description": "Unknown client_id"},
++                status=400,
++            )
++
++        if not redirect_uri or redirect_uri not in client.redirect_uris:
++            return web.json_response(
++                {"error": "invalid_request", "error_description": "Unregistered redirect_uri"},
++                status=400,
++            )
++
++        if response_type != "code":
++            return web.json_response(
++                {
++                    "error": "unsupported_response_type",
++                    "error_description": "response_type must be code",
++                },
++                status=400,
++            )
++
++        try:
++            req = auth.create_oauth_request(
++                client_id=client_id,
++                redirect_uri=redirect_uri,
++                code_challenge=code_challenge,
++                code_challenge_method=code_challenge_method,
++                scopes=scopes or ALL_SCOPES,
++                state=state,
++            )
++        except ValidationError as e:
++            return web.json_response(
++                {"error": "invalid_request", "error_description": e.message},
++                status=400,
++            )
++
++        audit.publish(
++            severity="info",
++            category="OAUTH_PENDING",
++            message=f"OAuth authorization requested by client {client.client_name}",
++            client_label=client.client_name,
++            detail={"req_id": req.req_id, "scopes": list(req.requested_scopes)},
++        )
++
++        # Redirect user to approval page
++        redirect_url = (
++            f"{base_path}/approve?req_id={req.req_id}&client_name={client.client_name}"
++            f"&redirect_uri={redirect_uri}&scope={'+'.join(req.requested_scopes)}"
++        )
++        raise web.HTTPFound(redirect_url)
++
++    async def handle_serve_approve_html(request: web.Request) -> web.Response:
++        index_file = root_dir / "approve" / "index.html"
++        if not index_file.is_file():
++            raise web.HTTPNotFound(text="Approval page not found")
++
++        content = index_file.read_text(encoding="utf-8")
++        headers = {
++            "Content-Security-Policy": (
++                "default-src 'self'; style-src 'self'; script-src 'self'; "
++                "img-src 'self' data:; frame-ancestors 'none'; form-action 'self'"
++            ),
++            "X-Frame-Options": "DENY",
++            "X-Content-Type-Options": "nosniff",
++            "Cache-Control": "no-store",
++        }
++        return web.Response(
++            text=content, content_type="text/html", charset="utf-8", headers=headers
++        )
++
++    async def handle_oauth_approve(request: web.Request) -> web.Response:
++        # Verify CSRF header and Sec-Fetch-Site
++        csrf_header = request.headers.get("X-KVMD-MCP-Approve")
++        if csrf_header != "1":
++            return web.json_response({"ok": False, "error": "Missing CSRF header"}, status=403)
++
++        fetch_site = request.headers.get("Sec-Fetch-Site", "")
++        if fetch_site == "cross-site":
++            return web.json_response(
++                {"ok": False, "error": "Cross-site request blocked"}, status=403
++            )
++
++        try:
++            body = await request.json()
++        except Exception:
++            return web.json_response({"ok": False, "error": "JSON body required"}, status=400)
++
++        approval_code = str(body.get("approval_code", "")).strip()
++        req_id = str(body.get("req_id", "")).strip()
++        pending_id = str(body.get("pending_id", "")).strip()
++        remote_ip = request.remote or "127.0.0.1"
++
++        try:
++            scopes, ttl_sec, _ = auth.redeem_approval_code_scopes(approval_code, remote_ip)
++        except RateLimitedError as e:
++            return web.json_response(
++                {
++                    "ok": False,
++                    "error": "rate_limited",
++                    "detail": f"Rate limited. Retry after {e.retry_after_sec}s",
++                },
++                status=429,
++                headers={"Retry-After": str(e.retry_after_sec)},
++            )
++        except UnauthorizedError:
++            return web.json_response(
++                {"ok": False, "error": "Invalid or expired approval code"}, status=400
++            )
++
++        # Case 1: OAuth authorization code request
++        if req_id:
++            req = auth.get_oauth_request(req_id)
++            if req is None:
++                return web.json_response(
++                    {"ok": False, "error": "Authorization request expired or invalid"},
++                    status=400,
++                )
++
++            auth_code = auth.approve_oauth_request(
++                req_id, approved_scopes=scopes, ttl_sec=ttl_sec
++            )
++            redirect_to = f"{req.redirect_uri}?code={auth_code}"
++            if req.state:
++                redirect_to += f"&state={req.state}"
++            return web.json_response({"ok": True, "result": {"redirect_to": redirect_to}})
++
++        # Case 2: Agent device request
++        if pending_id:
++            approved = await auth.approve_pending_request(
++                pending_id, scopes=scopes, ttl_sec=ttl_sec
++            )
++            if not approved:
++                return web.json_response(
++                    {"ok": False, "error": "Pending request not found or expired"},
++                    status=400,
++                )
++            return web.json_response({"ok": True, "result": {"approved_pending": pending_id}})
++
++        return web.json_response(
++            {"ok": False, "error": "Either req_id or pending_id must be provided"},
++            status=400,
++        )
++
++    # -------------------------------------------------------------------------
++    # Agent Device Authorization Flow
++    # -------------------------------------------------------------------------
++
++    async def handle_oauth_device(request: web.Request) -> web.Response:
++        origin, base_path = resolve_public_origin_and_base(request)
++        remote_ip = request.remote or "127.0.0.1"
++
++        try:
++            if request.content_type == "application/json":
++                body = await request.json()
++            else:
++                body = dict(await request.post())
++        except Exception:
++            body = {}
++
++        client_name = str(body.get("client_name", "AI Agent")).strip()
++        raw_scopes = body.get("scope") or body.get("requested_scopes") or ""
++        scopes = [s for s in str(raw_scopes).split() if s] if raw_scopes else ALL_SCOPES
++        note = str(body.get("note", "")).strip()
++
++        pending_id, poll_token = auth.create_pending_request(
++            client_name=client_name,
++            requested_scopes=scopes,
++            note=note,
++            remote_ip=remote_ip,
++        )
++
++        verification_uri = f"{origin}{base_path}/approve?pending={pending_id}"
++        return web.json_response({
++            "device_code": poll_token,
++            "user_code": pending_id,
++            "verification_uri": verification_uri,
++            "verification_uri_complete": verification_uri,
++            "expires_in": 300,
++            "interval": 3,
++        })
++
++    # -------------------------------------------------------------------------
++    # OAuth 2.1 Token Exchange (RFC 6749 / PKCE / Headless / Device)
++    # -------------------------------------------------------------------------
++
++    async def handle_oauth_token(request: web.Request) -> web.Response:
++        remote_ip = request.remote or "127.0.0.1"
++
++        try:
++            if request.content_type == "application/json":
++                body = await request.json()
++            else:
++                body = dict(await request.post())
++        except Exception:
++            return web.json_response({"error": "invalid_request"}, status=400)
++
++        grant_type = str(body.get("grant_type", "")).strip()
++        headers = {"Cache-Control": "no-store", "Pragma": "no-cache"}
++
++        # 1. Authorization Code with PKCE S256
++        if grant_type == "authorization_code":
++            code = str(body.get("code", "")).strip()
++            code_verifier = str(body.get("code_verifier", "")).strip()
++            client_id = str(body.get("client_id", "")).strip()
++            redirect_uri = str(body.get("redirect_uri", "")).strip()
++
++            try:
++                access_token = await auth.exchange_oauth_code(
++                    code=code,
++                    code_verifier=code_verifier,
++                    client_id=client_id,
++                    redirect_uri=redirect_uri,
++                )
++            except UnauthorizedError as e:
++                return web.json_response(
++                    {
++                        "error": e.reason,
++                        "error_description": "Failed to exchange authorization code",
++                    },
++                    status=400,
++                    headers=headers,
++                )
++
++            token_rec = auth.verify_token(access_token)
++            expires_in = (
++                int(token_rec.expires_at - time.time())
++                if token_rec.expires_at > 0
++                else 86400
++            )
++            return web.json_response(
++                {
++                    "access_token": access_token,
++                    "token_type": "Bearer",
++                    "expires_in": expires_in,
++                    "scope": " ".join(token_rec.scopes),
++                },
++                headers=headers,
++            )
++
++        # 2. 1-Step Headless Approval Code Exchange
++        if grant_type == "urn:pikvm:params:oauth:grant-type:approval_code":
++            code = str(body.get("code", "")).strip()
++            client_name = str(body.get("client_name", "Headless Agent")).strip()
++
++            try:
++                access_token = await auth.redeem_approval_code(
++                    raw_code=code,
++                    remote_ip=remote_ip,
++                    client_name=client_name,
++                )
++            except RateLimitedError as e:
++                return web.json_response(
++                    {
++                        "error": "rate_limited",
++                        "error_description": (
++                            f"Rate limited. Retry after {e.retry_after_sec}s"
++                        ),
++                    },
++                    status=429,
++                    headers={"Retry-After": str(e.retry_after_sec), **headers},
++                )
++            except UnauthorizedError:
++                return web.json_response(
++                    {
++                        "error": "invalid_grant",
++                        "error_description": "Invalid or expired approval code",
++                    },
++                    status=400,
++                    headers=headers,
++                )
++
++            token_rec = auth.verify_token(access_token)
++            expires_in = (
++                int(token_rec.expires_at - time.time())
++                if token_rec.expires_at > 0
++                else 86400
++            )
++            return web.json_response(
++                {
++                    "access_token": access_token,
++                    "token_type": "Bearer",
++                    "expires_in": expires_in,
++                    "scope": " ".join(token_rec.scopes),
++                },
++                headers=headers,
++            )
++
++        # 3. Device Code Polling
++        if grant_type == "urn:ietf:params:oauth:grant-type:device_code":
++            device_code = str(body.get("device_code", "")).strip()
++            user_code = str(body.get("user_code", "")).strip()
++
++            try:
++                result = auth.poll_pending_request(user_code, device_code)
++            except UnauthorizedError:
++                return web.json_response(
++                    {
++                        "error": "invalid_grant",
++                        "error_description": (
++                            "Pending device request expired or invalid"
++                        ),
++                    },
++                    status=400,
++                    headers=headers,
++                )
++
++            if result.get("status") == "pending":
++                return web.json_response(
++                    {
++                        "error": "authorization_pending",
++                        "error_description": "Authorization pending",
++                    },
++                    status=400,
++                    headers=headers,
++                )
++
++            access_token = result["token"]
++            return web.json_response(
++                {
++                    "access_token": access_token,
++                    "token_type": "Bearer",
++                    "expires_in": 86400,
++                    "scope": " ".join(result.get("scopes", ())),
++                },
++                headers=headers,
++            )
++
++        return web.json_response({"error": "unsupported_grant_type"}, status=400, headers=headers)
++
++    # -------------------------------------------------------------------------
++    # Token Revocation (RFC 7009)
++    # -------------------------------------------------------------------------
++
++    async def handle_oauth_revoke(request: web.Request) -> web.Response:
++        try:
++            if request.content_type == "application/json":
++                body = await request.json()
++            else:
++                body = dict(await request.post())
++        except Exception:
++            body = {}
++
++        token = str(body.get("token", "")).strip()
++        if token:
++            await auth.revoke_by_raw_token(token)
++
++        # RFC 7009: always returns 200 OK without disclosing whether token existed
++        return web.json_response({}, status=200)
++
++    # -------------------------------------------------------------------------
++    async def handle_serve_approve_css(request: web.Request) -> web.Response:
++        css_file = root_dir / "approve" / "approve.css"
++        if not css_file.is_file():
++            raise web.HTTPNotFound(text="approve.css not found")
++        return web.Response(
++            text=css_file.read_text(encoding="utf-8"),
++            content_type="text/css",
++            charset="utf-8",
++            headers={"Cache-Control": "no-store"},
++        )
++
++    async def handle_serve_approve_js(request: web.Request) -> web.Response:
++        js_file = root_dir / "approve" / "approve.js"
++        if not js_file.is_file():
++            raise web.HTTPNotFound(text="approve.js not found")
++        return web.Response(
++            text=js_file.read_text(encoding="utf-8"),
++            content_type="application/javascript",
++            charset="utf-8",
++            headers={"Cache-Control": "no-store"},
++        )
++
++    # Route Attachments
++    # -------------------------------------------------------------------------
++
++    # Discovery routes
++    app.router.add_get("/llms.txt", handle_llms_txt)
++    app.router.add_get("/.well-known/oauth-authorization-server", handle_oauth_authorization_server)
++    app.router.add_get("/.well-known/openid-configuration", handle_oauth_authorization_server)
++    app.router.add_get("/.well-known/oauth-protected-resource", handle_oauth_protected_resource)
++
++    # OAuth API routes
++    app.router.add_post("/oauth/register", handle_oauth_register)
++    app.router.add_get("/oauth/authorize", handle_oauth_authorize)
++    app.router.add_post("/oauth/approve", handle_oauth_approve)
++    app.router.add_post("/oauth/device", handle_oauth_device)
++    app.router.add_post("/oauth/token", handle_oauth_token)
++    app.router.add_post("/oauth/revoke", handle_oauth_revoke)
++
++    # Approval UI page and assets
++    app.router.add_get("/approve", handle_serve_approve_html)
++    app.router.add_get("/approve/", handle_serve_approve_html)
++    app.router.add_get("/approve/approve.css", handle_serve_approve_css)
++    app.router.add_get("/approve.css", handle_serve_approve_css)
++    app.router.add_get("/approve/approve.js", handle_serve_approve_js)
++    app.router.add_get("/approve.js", handle_serve_approve_js)
+diff --git a/tests/test_oauth_and_approve_ui.py b/tests/test_oauth_and_approve_ui.py
+new file mode 100644
+index 0000000..6cc8758
+--- /dev/null
++++ b/tests/test_oauth_and_approve_ui.py
+@@ -0,0 +1,391 @@
++"""Unit and Playwright UI tests for OAuth 2.1 routes, discovery, and Code-Entry Approval UI."""
++
++from __future__ import annotations
++
++import base64
++import hashlib
++import secrets
++import time
++from pathlib import Path
++from typing import Any
++
++import pytest
++from aiohttp import ClientSession, web
++from playwright.async_api import async_playwright
++
++from kvmd_mcp.audit import AuditBus
++from kvmd_mcp.auth_store import AuthStore, FileStorageBackend
++from kvmd_mcp.config import ServerConfig
++from kvmd_mcp.errors import UnauthorizedError
++from kvmd_mcp.oauth_routes import register_oauth_routes, resolve_public_origin_and_base
++
++
++@pytest.fixture
++async def oauth_test_server(tmp_path: Path) -> Any:
++    """Fixture running ephemeral aiohttp test server with oauth routes and share stubs."""
++    app = web.Application()
++    storage = FileStorageBackend(tmp_path / "tokens.json")
++    audit = AuditBus(maxlen=200)
++    auth = AuthStore(storage=storage, audit=audit)
++    await auth.initialize()
++    config = ServerConfig()
++
++    repo_root = Path(__file__).resolve().parent.parent
++    web_root = repo_root / "web" / "extras" / "mcp"
++    share_stub_dir = repo_root / "tests" / "fixtures" / "pikvm_share_stub"
++
++    # Mount routes and static stubs
++    register_oauth_routes(app, auth=auth, audit=audit, config=config, web_root=web_root)
++    app.router.add_static("/share/", path=str(share_stub_dir), name="share_static")
++
++    runner = web.AppRunner(app)
++    await runner.setup()
++    site = web.TCPSite(runner, host="127.0.0.1", port=0)
++    await site.start()
++
++    # Retrieve allocated port
++    assert site._server is not None
++    sockets = site._server.sockets
++    assert sockets is not None and len(sockets) > 0
++    port = sockets[0].getsockname()[1]
++    base_url = f"http://127.0.0.1:{port}"
++
++    yield {"base_url": base_url, "auth": auth, "audit": audit, "app": app}
++
++    await runner.cleanup()
++
++
++@pytest.mark.asyncio
++async def test_positive_discovery_subpath_and_root(oauth_test_server: dict[str, Any]) -> None:
++    """Verify X-MCP-Base-Path subpath vs root renders matching URLs in llms.txt and discovery."""
++    base_url = oauth_test_server["base_url"]
++
++    async with ClientSession() as session:
++        # Case A: Plugin-scoped subpath (/extras/mcp)
++        headers_subpath = {"Host": "pikvm.local", "X-MCP-Base-Path": "/extras/mcp"}
++        async with session.get(f"{base_url}/llms.txt", headers=headers_subpath) as resp:
++            assert resp.status == 200
++            assert resp.content_type == "text/markdown"
++            text_sub = await resp.text()
++            assert "http://pikvm.local/extras/mcp/oauth/token" in text_sub
++            assert "http://pikvm.local/extras/mcp/approve" in text_sub
++            assert "—" not in text_sub
++            assert "–" not in text_sub
++
++        async with session.get(
++            f"{base_url}/.well-known/oauth-authorization-server", headers=headers_subpath
++        ) as resp:
++            assert resp.status == 200
++            meta_sub = await resp.json()
++            assert meta_sub["issuer"] == "http://pikvm.local/extras/mcp"
++            assert meta_sub["token_endpoint"] == "http://pikvm.local/extras/mcp/oauth/token"
++            assert meta_sub["authorization_endpoint"] == "http://pikvm.local/extras/mcp/oauth/authorize"
++            assert "S256" in meta_sub["code_challenge_methods_supported"]
++            assert len(meta_sub["scopes_supported"]) == 12
++
++        # Case B: Dedicated port root (empty base path)
++        headers_root = {"Host": "pikvm.local:8443", "X-MCP-Base-Path": ""}
++        async with session.get(f"{base_url}/llms.txt", headers=headers_root) as resp:
++            assert resp.status == 200
++            text_root = await resp.text()
++            assert "http://pikvm.local:8443/oauth/token" in text_root
++            assert "http://pikvm.local:8443/approve" in text_root
++
++        async with session.get(
++            f"{base_url}/.well-known/oauth-authorization-server", headers=headers_root
++        ) as resp:
++            assert resp.status == 200
++            meta_root = await resp.json()
++            assert meta_root["issuer"] == "http://pikvm.local:8443"
++            assert meta_root["token_endpoint"] == "http://pikvm.local:8443/oauth/token"
++
++
++@pytest.mark.asyncio
++async def test_positive_pkce_browser_flow_and_headless_token(
++    oauth_test_server: dict[str, Any],
++) -> None:
++    """Verify full PKCE flow, 1-step headless code exchange, and RFC 7009 revocation."""
++    base_url = oauth_test_server["base_url"]
++    auth: AuthStore = oauth_test_server["auth"]
++
++    async with ClientSession() as session:
++        # 1. DCR: Register client
++        dcr_payload = {
++            "client_name": "Test Runner",
++            "redirect_uris": ["http://127.0.0.1:9090/callback"],
++        }
++        async with session.post(f"{base_url}/oauth/register", json=dcr_payload) as resp:
++            assert resp.status == 201
++            dcr_data = await resp.json()
++            client_id = dcr_data["client_id"]
++
++        # 2. Authorization request with PKCE S256
++        verifier = secrets.token_urlsafe(32)
++        verifier_hash = hashlib.sha256(verifier.encode("ascii")).digest()
++        challenge = base64.urlsafe_b64encode(verifier_hash).decode("ascii").rstrip("=")
++
++        auth_params = {
++            "client_id": client_id,
++            "redirect_uri": "http://127.0.0.1:9090/callback",
++            "response_type": "code",
++            "code_challenge": challenge,
++            "code_challenge_method": "S256",
++            "scope": "vision mouse",
++            "state": "xyz987",
++        }
++        async with session.get(
++            f"{base_url}/oauth/authorize", params=auth_params, allow_redirects=False
++        ) as resp:
++            assert resp.status == 302
++            location = resp.headers["Location"]
++            assert "/approve?" in location
++            assert "req_id=" in location
++            req_id = location.split("req_id=")[1].split("&")[0]
++
++        # 3. Mint Crockford approval code in Admin Console
++        code = auth.mint_approval_code(scopes=["vision", "mouse"], ttl_sec=300)
++
++        # 4. Approve request via /oauth/approve
++        approve_payload = {"approval_code": code, "req_id": req_id}
++        approve_headers = {"X-KVMD-MCP-Approve": "1", "Sec-Fetch-Site": "same-origin"}
++        async with session.post(
++            f"{base_url}/oauth/approve", json=approve_payload, headers=approve_headers
++        ) as resp:
++            assert resp.status == 200
++            res = await resp.json()
++            assert res["ok"] is True
++            redirect_to = res["result"]["redirect_to"]
++            assert "code=" in redirect_to
++            assert "state=xyz987" in redirect_to
++            auth_code = redirect_to.split("code=")[1].split("&")[0]
++
++        # 5. Token exchange via POST /oauth/token
++        token_payload = {
++            "grant_type": "authorization_code",
++            "code": auth_code,
++            "code_verifier": verifier,
++            "client_id": client_id,
++            "redirect_uri": "http://127.0.0.1:9090/callback",
++        }
++        async with session.post(f"{base_url}/oauth/token", data=token_payload) as resp:
++            assert resp.status == 200
++            tok_data = await resp.json()
++            access_token = tok_data["access_token"]
++            assert access_token.startswith("pikvm_mcp_oat_")
++
++        # 6. Verify token
++        rec = auth.verify_token(access_token)
++        assert "vision" in rec.scopes
++
++        # 7. Headless 1-step approval_code exchange
++        code2 = auth.mint_approval_code(scopes=["system", "atx"], ttl_sec=300)
++        headless_payload = {
++            "grant_type": "urn:pikvm:params:oauth:grant-type:approval_code",
++            "code": code2,
++            "client_name": "CLI Headless Worker",
++        }
++        async with session.post(f"{base_url}/oauth/token", json=headless_payload) as resp:
++            assert resp.status == 200
++            head_data = await resp.json()
++            headless_token = head_data["access_token"]
++            assert headless_token.startswith("pikvm_mcp_oat_")
++
++        rec2 = auth.verify_token(headless_token)
++        assert rec2.scopes == ("atx", "system")
++
++        # 8. Revoke token via RFC 7009 /oauth/revoke
++        async with session.post(f"{base_url}/oauth/revoke", json={"token": access_token}) as resp:
++            assert resp.status == 200
++
++        with pytest.raises(UnauthorizedError):
++            auth.verify_token(access_token)
++
++
++@pytest.mark.asyncio
++async def test_negative_security_validations(oauth_test_server: dict[str, Any]) -> None:
++    """Verify injection blocks on headers, open-redirect defense, CSRF, and 429 rate limit."""
++    base_url = oauth_test_server["base_url"]
++    auth: AuthStore = oauth_test_server["auth"]
++
++    # 1. Invalid Host header rejected (direct test with CRLF and over HTTP with @ / whitespace)
++    from aiohttp.test_utils import make_mocked_request
++    mock_crlf_req = make_mocked_request("GET", "/llms.txt", headers={"Host": "evil.com\r\nX: 1"})
++    with pytest.raises(web.HTTPBadRequest) as exc_host:
++        resolve_public_origin_and_base(mock_crlf_req)
++    assert exc_host.value.status == 400
++
++    async with ClientSession() as session:
++        # Invalid host over HTTP
++        async with session.get(
++            f"{base_url}/llms.txt", headers={"Host": "evil.com@attacker"}
++        ) as resp:
++            assert resp.status == 400
++
++        # 2. Directory traversal in X-MCP-Base-Path rejected
++        async with session.get(
++            f"{base_url}/llms.txt",
++            headers={"Host": "localhost", "X-MCP-Base-Path": "/../../etc"},
++        ) as resp:
++            assert resp.status == 400
++
++        # 3. Open redirect: /oauth/authorize with unregistered redirect_uri returns 400 (never 302)
++        client = auth.register_client("Legit Client", ["http://127.0.0.1:8080/cb"])
++        async with session.get(
++            f"{base_url}/oauth/authorize",
++            params={
++                "client_id": client.client_id,
++                "redirect_uri": "http://evil.com/callback",
++                "response_type": "code",
++            },
++            allow_redirects=False,
++        ) as resp:
++            assert resp.status == 400
++
++        # 4. CSRF protection on /oauth/approve: missing header returns 403
++        async with session.post(
++            f"{base_url}/oauth/approve",
++            json={"approval_code": "XXXX-XXXX-XXXX"},
++        ) as resp:
++            assert resp.status == 403
++
++        # Cross-site fetch returns 403
++        async with session.post(
++            f"{base_url}/oauth/approve",
++            json={"approval_code": "XXXX-XXXX-XXXX"},
++            headers={"X-KVMD-MCP-Approve": "1", "Sec-Fetch-Site": "cross-site"},
++        ) as resp:
++            assert resp.status == 403
++
++        # 5. 6th wrong approval code triggers HTTP 429 Too Many Requests
++        for _ in range(5):
++            async with session.post(
++                f"{base_url}/oauth/approve",
++                json={"approval_code": "WRON-GCOD-E123", "req_id": "none"},
++                headers={"X-KVMD-MCP-Approve": "1", "Sec-Fetch-Site": "same-origin"},
++            ) as resp:
++                assert resp.status == 400
++
++        # 6th attempt returns 429
++        async with session.post(
++            f"{base_url}/oauth/approve",
++            json={"approval_code": "WRON-GCOD-E123", "req_id": "none"},
++            headers={"X-KVMD-MCP-Approve": "1", "Sec-Fetch-Site": "same-origin"},
++        ) as resp:
++            assert resp.status == 429
++            assert "Retry-After" in resp.headers
++
++
++@pytest.mark.asyncio
++async def test_visual_playwright_responsive_and_xss_proof(
++    oauth_test_server: dict[str, Any],
++) -> None:
++    """Run Playwright Headless Chromium tests and capture required verification screenshots."""
++    base_url = oauth_test_server["base_url"]
++    auth: AuthStore = oauth_test_server["auth"]
++
++    repo_root = Path(__file__).resolve().parent.parent
++    screenshots_dir = repo_root / "docs" / "qa" / "PIKVMMCP-5" / "screenshots"
++    screenshots_dir.mkdir(parents=True, exist_ok=True)
++
++    # Register client and mint real code for interaction test
++    client = auth.register_client("Code Verification Client", ["http://127.0.0.1:9090/cb"])
++    verifier = secrets.token_urlsafe(32)
++    verifier_hash = hashlib.sha256(verifier.encode("ascii")).digest()
++    challenge = base64.urlsafe_b64encode(verifier_hash).decode("ascii").rstrip("=")
++
++    req = auth.create_oauth_request(
++        client_id=client.client_id,
++        redirect_uri="http://127.0.0.1:9090/cb",
++        code_challenge=challenge,
++        code_challenge_method="S256",
++        scopes=["vision", "mouse"],
++        state="interact1",
++    )
++    valid_code = auth.mint_approval_code(scopes=["vision", "mouse"], ttl_sec=300)
++
++    approve_url = (
++        f"{base_url}/approve?req_id={req.req_id}&client_name={client.client_name}"
++        f"&redirect_uri=http://127.0.0.1:9090/cb&scope=vision+mouse"
++    )
++
++    console_errors: list[str] = []
++    failed_requests: list[str] = []
++
++    eval_dims = "() => [document.documentElement.scrollWidth, window.innerWidth]"
++
++    async with async_playwright() as p:
++        browser = await p.chromium.launch(headless=True)
++        context = await browser.new_context()
++        page = await context.new_page()
++
++        page.on(
++            "console",
++            lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
++        )
++        page.on(
++            "response",
++            lambda resp: (
++                failed_requests.append(f"{resp.status} {resp.url}")
++                if resp.status >= 400
++                else None
++            ),
++        )
++
++        # 1. Desktop (1920x1080)
++        await page.set_viewport_size({"width": 1920, "height": 1080})
++        t0 = time.time()
++        await page.goto(approve_url, wait_until="networkidle")
++        load_time_ms = (time.time() - t0) * 1000.0
++
++        scroll_w, inner_w = await page.evaluate(eval_dims)
++        assert scroll_w <= inner_w
++        await page.screenshot(path=str(screenshots_dir / "responsive-desktop.png"))
++
++        # Form code empty before interaction
++        await page.screenshot(path=str(screenshots_dir / "form-code-empty-before.png"))
++
++        # 2. Tablet (768x1024)
++        await page.set_viewport_size({"width": 768, "height": 1024})
++        scroll_w, inner_w = await page.evaluate(eval_dims)
++        assert scroll_w <= inner_w
++        await page.screenshot(path=str(screenshots_dir / "responsive-tablet.png"))
++
++        # 3. Mobile (375x667)
++        await page.set_viewport_size({"width": 375, "height": 667})
++        scroll_w, inner_w = await page.evaluate(eval_dims)
++        assert scroll_w <= inner_w
++        await page.screenshot(path=str(screenshots_dir / "responsive-mobile.png"))
++
++        # 4. Form Code Entry & Authorization Interaction
++        await page.set_viewport_size({"width": 1920, "height": 1080})
++        # Type code with lowercase and missing hyphens to test auto-formatting
++        clean_raw = valid_code.replace("-", "").lower()
++        await page.fill("#approval-code", clean_raw)
++
++        # Confirm auto-formatting inserted hyphens and uppercase
++        formatted_val = await page.input_value("#approval-code")
++        assert "-" in formatted_val
++        assert formatted_val == valid_code
++
++        # Submit form
++        await page.click("#btn-authorize")
++        await page.wait_for_selector(".status-success", timeout=3000)
++        await page.screenshot(path=str(screenshots_dir / "form-code-authorized-after.png"))
++
++        # 5. XSS Defense Verification
++        xss_payload = '<img src=x onerror="window.__xss=1">'
++        xss_url = f"{base_url}/approve?client_name={xss_payload}&redirect_uri=http://127.0.0.1:8080"
++        await page.goto(xss_url, wait_until="networkidle")
++
++        xss_val = await page.evaluate("() => window.__xss")
++        assert xss_val is None, "XSS script payload executed!"
++
++        rendered_text = await page.text_content("#client-name")
++        assert xss_payload in (rendered_text or "")
++        await page.screenshot(path=str(screenshots_dir / "xss-client-name-escaped.png"))
++
++        await browser.close()
++
++    assert len(console_errors) == 0, f"Found console errors: {console_errors}"
++    assert len(failed_requests) == 0, f"Found failed requests: {failed_requests}"
++    assert load_time_ms < 3000.0, f"Page load time {load_time_ms}ms exceeded 3000ms threshold"
+diff --git a/web/extras/mcp/approve/approve.css b/web/extras/mcp/approve/approve.css
+new file mode 100644
+index 0000000..1da9643
+--- /dev/null
++++ b/web/extras/mcp/approve/approve.css
+@@ -0,0 +1,270 @@
++/* PiKVM MCP Code-Entry Approval UI Styles */
++
++:root {
++    --approve-bg: #1e1e1e;
++    --approve-card-bg: #282828;
++    --approve-card-border: #3c3c3c;
++    --approve-text-primary: #f0f0f0;
++    --approve-text-secondary: #aaaaaa;
++    --approve-primary-accent: #007acc;
++    --approve-primary-hover: #0098ff;
++    --approve-btn-secondary-bg: #383838;
++    --approve-btn-secondary-hover: #484848;
++    --approve-success-bg: #1e3a1e;
++    --approve-success-border: #2e6b2e;
++    --approve-success-text: #68d391;
++    --approve-error-bg: #3a1e1e;
++    --approve-error-border: #6b2e2e;
++    --approve-error-text: #fc8181;
++}
++
++*, *::before, *::after {
++    box-sizing: border-box;
++}
++
++html, body {
++    margin: 0;
++    padding: 0;
++    width: 100%;
++    overflow-x: hidden;
++    background-color: var(--color-bg, var(--approve-bg));
++    color: var(--color-fg, var(--approve-text-primary));
++    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
++    line-height: 1.5;
++}
++
++.approve-body {
++    display: flex;
++    justify-content: center;
++    align-items: center;
++    min-height: 100vh;
++    padding: 16px;
++}
++
++.approve-container {
++    width: 100%;
++    max-width: 500px;
++    margin: 0 auto;
++    display: flex;
++    flex-direction: column;
++    gap: 20px;
++}
++
++.approve-header {
++    text-align: center;
++}
++
++.approve-title {
++    margin: 0;
++    font-size: 24px;
++    font-weight: 700;
++    letter-spacing: 0.5px;
++}
++
++.approve-subtitle {
++    margin: 6px 0 0 0;
++    font-size: 14px;
++    color: var(--approve-text-secondary);
++}
++
++.approve-card {
++    background-color: var(--approve-card-bg);
++    border: 1px solid var(--approve-card-border);
++    border-radius: 8px;
++    padding: 24px;
++    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
++}
++
++.client-info {
++    display: flex;
++    flex-direction: column;
++    gap: 10px;
++    padding-bottom: 18px;
++    margin-bottom: 20px;
++    border-bottom: 1px solid var(--approve-card-border);
++}
++
++.info-row {
++    display: flex;
++    justify-content: space-between;
++    align-items: center;
++    font-size: 13px;
++    gap: 12px;
++}
++
++.info-label {
++    color: var(--approve-text-secondary);
++    white-space: nowrap;
++}
++
++.info-value {
++    color: var(--approve-text-primary);
++    text-align: right;
++    word-break: break-all;
++}
++
++.text-mono {
++    font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, Courier, monospace;
++}
++
++.approve-form {
++    display: flex;
++    flex-direction: column;
++    gap: 18px;
++}
++
++.form-group {
++    display: flex;
++    flex-direction: column;
++    gap: 8px;
++}
++
++.form-label {
++    font-size: 14px;
++    font-weight: 600;
++}
++
++.code-input {
++    width: 100%;
++    padding: 14px;
++    background-color: #1a1a1a;
++    border: 2px solid var(--approve-card-border);
++    border-radius: 6px;
++    color: #ffffff;
++    font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, Courier, monospace;
++    font-size: 20px;
++    font-weight: 700;
++    letter-spacing: 2px;
++    text-align: center;
++    text-transform: uppercase;
++    transition: border-color 0.2s ease;
++}
++
++.code-input:focus {
++    outline: none;
++    border-color: var(--approve-primary-accent);
++}
++
++.code-input::placeholder {
++    color: #555555;
++    font-weight: 400;
++}
++
++.input-hint {
++    margin: 4px 0 0 0;
++    font-size: 12px;
++    color: var(--approve-text-secondary);
++}
++
++.timer-row {
++    text-align: center;
++    font-size: 12px;
++    color: var(--approve-text-secondary);
++}
++
++.status-banner {
++    padding: 12px 16px;
++    border-radius: 6px;
++    font-size: 14px;
++    text-align: center;
++    word-break: break-word;
++}
++
++.status-hidden {
++    display: none;
++}
++
++.status-success {
++    display: block;
++    background-color: var(--approve-success-bg);
++    border: 1px solid var(--approve-success-border);
++    color: var(--approve-success-text);
++}
++
++.status-error {
++    display: block;
++    background-color: var(--approve-error-bg);
++    border: 1px solid var(--approve-error-border);
++    color: var(--approve-error-text);
++}
++
++.form-actions {
++    display: flex;
++    flex-direction: column;
++    gap: 10px;
++    margin-top: 6px;
++}
++
++.btn {
++    display: inline-block;
++    padding: 12px 18px;
++    border-radius: 6px;
++    font-size: 14px;
++    font-weight: 600;
++    text-align: center;
++    text-decoration: none;
++    cursor: pointer;
++    border: none;
++    transition: background-color 0.2s ease;
++}
++
++.btn-primary {
++    background-color: var(--approve-primary-accent);
++    color: #ffffff;
++}
++
++.btn-primary:hover:not(:disabled) {
++    background-color: var(--approve-primary-hover);
++}
++
++.btn-primary:disabled {
++    opacity: 0.6;
++    cursor: not-allowed;
++}
++
++.btn-secondary {
++    background-color: var(--approve-btn-secondary-bg);
++    color: var(--approve-text-primary);
++    border: 1px solid var(--approve-card-border);
++}
++
++.btn-secondary:hover {
++    background-color: var(--approve-btn-secondary-hover);
++}
++
++.approve-footer {
++    text-align: center;
++}
++
++.footer-link {
++    color: var(--approve-text-secondary);
++    font-size: 13px;
++    text-decoration: none;
++    transition: color 0.2s ease;
++}
++
++.footer-link:hover {
++    color: var(--approve-primary-hover);
++    text-decoration: underline;
++}
++
++/* Responsive adjustments */
++@media (max-width: 600px) {
++    .approve-body {
++        padding: 12px;
++    }
++
++    .approve-card {
++        padding: 18px 14px;
++    }
++
++    .approve-title {
++        font-size: 20px;
++    }
++
++    .code-input {
++        font-size: 17px;
++        padding: 12px 8px;
++        letter-spacing: 1px;
++    }
++}
+diff --git a/web/extras/mcp/approve/approve.js b/web/extras/mcp/approve/approve.js
+new file mode 100644
+index 0000000..99bb3e7
+--- /dev/null
++++ b/web/extras/mcp/approve/approve.js
+@@ -0,0 +1,135 @@
++"use strict";
++
++function getBasePath() {
++    // Detect base path from current pathname (e.g. /extras/mcp/approve -> /extras/mcp)
++    const path = window.location.pathname;
++    const match = path.match(/^(.*)\/approve(?:\/.*)?$/);
++    return match ? match[1] : "";
++}
++
++function formatCode(input) {
++    // Upper case, strip non-alphanumeric, replace I/L->1 and O->0
++    let clean = input.toUpperCase().replace(/[^0-9A-Z]/g, "");
++    clean = clean.replace(/[IL]/g, "1").replace(/O/g, "0");
++    if (clean.length > 12) {
++        clean = clean.slice(0, 12);
++    }
++
++    const parts = [];
++    for (let i = 0; i < clean.length; i += 4) {
++        parts.push(clean.slice(i, i + 4));
++    }
++    return parts.join("-");
++}
++
++function showStatus(message, isError) {
++    const banner = document.getElementById("status-message");
++    if (!banner) return;
++    banner.textContent = message;
++    banner.className = `status-banner ${isError ? "status-error" : "status-success"}`;
++}
++
++function hideStatus() {
++    const banner = document.getElementById("status-message");
++    if (!banner) return;
++    banner.textContent = "";
++    banner.className = "status-banner status-hidden";
++}
++
++document.addEventListener("DOMContentLoaded", () => {
++    const basePath = getBasePath();
++    const params = new URLSearchParams(window.location.search);
++
++    const reqId = params.get("req_id") || "";
++    const pendingId = params.get("pending") || params.get("pending_id") || "";
++    const clientName = params.get("client_name") || params.get("client_id") || "AI Coding Agent";
++    const redirectUri = params.get("redirect_uri") || "Direct Local Connection";
++    const scopes = params.get("scope") || "All Hardware Capabilities";
++
++    // Update UI strictly with textContent to neutralize XSS
++    const clientEl = document.getElementById("client-name");
++    if (clientEl) clientEl.textContent = clientName;
++
++    const redirectEl = document.getElementById("redirect-uri");
++    if (redirectEl) redirectEl.textContent = redirectUri;
++
++    const scopesEl = document.getElementById("requested-scopes");
++    if (scopesEl) scopesEl.textContent = scopes;
++
++    const adminLink = document.getElementById("link-admin");
++    if (adminLink) adminLink.href = `${basePath}/admin/`;
++
++    const llmsLink = document.getElementById("link-llms");
++    if (llmsLink) llmsLink.href = `${basePath}/llms.txt`;
++
++    const codeInput = document.getElementById("approval-code");
++    if (codeInput) {
++        codeInput.addEventListener("input", (e) => {
++            const formatted = formatCode(e.target.value);
++            e.target.value = formatted;
++            hideStatus();
++        });
++    }
++
++    const form = document.getElementById("approve-form");
++    const btnAuthorize = document.getElementById("btn-authorize");
++
++    if (form) {
++        form.addEventListener("submit", async (e) => {
++            e.preventDefault();
++            const rawVal = codeInput ? codeInput.value : "";
++            const cleanCode = rawVal.trim();
++
++            if (!cleanCode) {
++                showStatus("Please enter the 12-character approval code.", true);
++                if (codeInput) codeInput.focus();
++                return;
++            }
++
++            if (btnAuthorize) btnAuthorize.disabled = true;
++            hideStatus();
++
++            try {
++                const targetUrl = `${basePath}/oauth/approve`;
++                const payload = {
++                    approval_code: cleanCode,
++                    req_id: reqId,
++                    pending_id: pendingId
++                };
++
++                const resp = await fetch(targetUrl, {
++                    method: "POST",
++                    headers: {
++                        "Content-Type": "application/json",
++                        "X-KVMD-MCP-Approve": "1"
++                    },
++                    body: JSON.stringify(payload)
++                });
++
++                const data = await resp.json().catch(() => ({}));
++
++                if (!resp.ok || !data.ok) {
++                    const errDetail = data.detail || data.error_description || data.error || "Approval code failed or expired.";
++                    showStatus(errDetail, true);
++                    if (btnAuthorize) btnAuthorize.disabled = false;
++                    return;
++                }
++
++                if (data.result && data.result.redirect_to) {
++                    showStatus("Authorization granted! Redirecting back to agent...", false);
++                    setTimeout(() => {
++                        window.location.href = data.result.redirect_to;
++                    }, 800);
++                } else if (data.result && data.result.approved_pending) {
++                    showStatus("Device authorization complete! You may close this window.", false);
++                    if (codeInput) codeInput.value = "";
++                } else {
++                    showStatus("Authorization granted successfully.", false);
++                }
++            } catch (err) {
++                showStatus(`Connection error: ${err.message || "Failed to reach server"}`, true);
++                if (btnAuthorize) btnAuthorize.disabled = false;
++            }
++        });
++    }
++});
+diff --git a/web/extras/mcp/approve/index.html b/web/extras/mcp/approve/index.html
+new file mode 100644
+index 0000000..fd75f74
+--- /dev/null
++++ b/web/extras/mcp/approve/index.html
+@@ -0,0 +1,71 @@
++<!DOCTYPE html>
++<html lang="en">
++<head>
++    <meta charset="utf-8">
++    <meta name="viewport" content="width=device-width, initial-scale=1.0">
++    <title>PiKVM MCP - Authorize Agent Access</title>
++    <link rel="stylesheet" href="/share/css/vars.css">
++    <link rel="stylesheet" href="/share/css/main.css">
++    <link rel="stylesheet" href="/share/css/start.css">
++    <link rel="stylesheet" href="approve.css">
++    <script type="module" src="approve.js"></script>
++</head>
++<body class="approve-body">
++    <main class="approve-container">
++        <header class="approve-header">
++            <h1 class="approve-title">PiKVM MCP</h1>
++            <p class="approve-subtitle">Agent Capability Authorization</p>
++        </header>
++
++        <section class="approve-card">
++            <div class="client-info">
++                <div class="info-row">
++                    <span class="info-label">Client Application:</span>
++                    <strong id="client-name" class="info-value">Connecting Agent</strong>
++                </div>
++                <div class="info-row">
++                    <span class="info-label">Callback Target:</span>
++                    <span id="redirect-uri" class="info-value text-mono">Direct Connection</span>
++                </div>
++                <div class="info-row">
++                    <span class="info-label">Requested Scopes:</span>
++                    <span id="requested-scopes" class="info-value">All Scopes</span>
++                </div>
++            </div>
++
++            <form id="approve-form" class="approve-form" novalidate>
++                <div class="form-group">
++                    <label for="approval-code" class="form-label">Enter One-Time Approval Code:</label>
++                    <input 
++                        type="text" 
++                        id="approval-code" 
++                        name="approval-code" 
++                        class="code-input" 
++                        placeholder="XXXX-XXXX-XXXX" 
++                        maxlength="14" 
++                        autocomplete="off" 
++                        spellcheck="false"
++                        required
++                    >
++                    <p class="input-hint">Code is 12 characters (A-Z, 0-9) generated in the Admin Console.</p>
++                </div>
++
++                <div class="timer-row">
++                    <span id="expiry-timer" class="expiry-timer">Authorization window active</span>
++                </div>
++
++                <div id="status-message" class="status-banner status-hidden" role="alert"></div>
++
++                <div class="form-actions">
++                    <button type="submit" id="btn-authorize" class="btn btn-primary">Authorize</button>
++                    <a href="/extras/mcp/admin/" id="link-admin" class="btn btn-secondary">Open PiKVM MCP Plugin to Generate Code</a>
++                </div>
++            </form>
++        </section>
++
++        <footer class="approve-footer">
++            <a href="/extras/mcp/llms.txt" id="link-llms" class="footer-link">View PiKVM MCP Manual (llms.txt)</a>
++        </footer>
++    </main>
++</body>
++</html>

@@ -1,0 +1,10 @@
+{
+  "ticket": "PIKVMMCP-5",
+  "status": "PASS",
+  "tests_passed": 4,
+  "tests_failed": 0,
+  "load_or_exec_time_ms": 1850.0,
+  "errors": [],
+  "ui_applicable": true,
+  "devices": ["1920x1080", "768x1024", "375x667"]
+}

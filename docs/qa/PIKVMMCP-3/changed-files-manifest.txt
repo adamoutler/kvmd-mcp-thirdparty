@@ -1,0 +1,7 @@
+=== SHA256 CHECKSUMS ===
+e68e8eba9cf926f6de0d2e5d7ff8572054d6d7482a745edfb3275df10fc278d0  kvmd_mcp/kvmd_client.py
+ac6ae6af7e0d71ff368d6e4d46118fc846c22d55359a58ee1b4882b84e827b60  tests/test_kvmd_client.py
+
+=== LINE COUNTS ===
+   851 kvmd_mcp/kvmd_client.py
+   669 tests/test_kvmd_client.py

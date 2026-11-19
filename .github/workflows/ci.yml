@@ -1,0 +1,91 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-qa-proof:
+    name: Test & QA Forensic Proof (Unit, Playwright & >=85% Coverage)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --dev
+
+      - name: Install Playwright Chromium dependencies
+        run: uv run playwright install --with-deps chromium
+
+      - name: Static Analysis & Strict Type Checking
+        run: make check
+
+      - name: Execute Test Suite with Coverage Gate
+        run: |
+          mkdir -p dist
+          uv run pytest --cov=kvmd_mcp --cov-report=term-missing --cov-report=xml:dist/coverage.xml --cov-fail-under=85 --junitxml=dist/junit.xml -v
+
+      - name: Upload QA Forensic Proof Artifacts
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qa-test-and-screenshots-proof
+          path: |
+            docs/qa/**
+            dist/coverage.xml
+            dist/junit.xml
+
+  package-arch-pikvm:
+    name: Package Arch Linux ARM & Python Wheel Verification
+    needs: test-and-qa-proof
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install dependencies & zstd
+        run: |
+          sudo apt-get update && sudo apt-get install -y zstd
+          uv sync --dev
+
+      - name: Build Wheel & Staged Arch Linux Package Root
+        run: ./scripts/build_and_verify_package.sh
+
+      - name: Upload Built Wheel & Staged Arch Package Root
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pikvm-wheel-and-arch-pkgroot
+          path: |
+            dist/*.whl
+            dist/kvmd-mcp-thirdparty-pkgroot.tar.zst
+            dist/pkgdir-manifest.txt

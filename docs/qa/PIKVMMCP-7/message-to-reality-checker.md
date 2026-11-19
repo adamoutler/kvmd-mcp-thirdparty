@@ -14,7 +14,7 @@ This ticket (`PIKVMMCP-7`) implements the backend dual Unix-domain socket daemon
 | **4. Forensic Proof Packet Complete**: All required raw proof files written to `docs/qa/PIKVMMCP-7/` | `docs/qa/PIKVMMCP-7/` directory listing | **100% SATISFIED**.<br>All 8 raw proof artifacts are populated and present on disk. |
 
 ## Raw Proof Artifact Index
-1. `docs/qa/PIKVMMCP-7/git-diff.patch` - Complete git show patch capturing commit `a17de63` in `kvmd-mcp-thirdparty`.
+1. `docs/qa/PIKVMMCP-7/git-diff.patch` - Complete git diff patch capturing commits `a17de63` and `24466d0` in `kvmd-mcp-thirdparty`.
 2. `docs/qa/PIKVMMCP-7/pikvm-packages-diff.patch` - Complete git show patch capturing commit `607175d` in `pikvm-packages`.
 3. `docs/qa/PIKVMMCP-7/changed-files-manifest.txt` - Complete SHA-256 checksums and line count catalog across both repositories.
 4. `docs/qa/PIKVMMCP-7/unit-test-results.txt` - Raw unedited console output of `uv run pytest tests/test_server_and_packaging.py -v`.

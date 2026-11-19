@@ -5,7 +5,7 @@ uv run mypy --strict kvmd_mcp
 Success: no issues found in 15 source files
 === uv build --wheel ===
 Building wheel...
-/home/adamoutler/.cache/uv/builds-v0/.tmpyIiTk8/lib/python3.13/site-packages/setuptools/config/_apply_pyprojecttoml.py:82: SetuptoolsDeprecationWarning: `project.license` as a TOML table is deprecated
+/home/adamoutler/.cache/uv/builds-v0/.tmpPNldMh/lib/python3.13/site-packages/setuptools/config/_apply_pyprojecttoml.py:82: SetuptoolsDeprecationWarning: `project.license` as a TOML table is deprecated
 !!
 
         ********************************************************************************
@@ -27,7 +27,7 @@ writing requirements to kvmd_mcp_thirdparty.egg-info/requires.txt
 writing top-level names to kvmd_mcp_thirdparty.egg-info/top_level.txt
 reading manifest file 'kvmd_mcp_thirdparty.egg-info/SOURCES.txt'
 writing manifest file 'kvmd_mcp_thirdparty.egg-info/SOURCES.txt'
-/home/adamoutler/.cache/uv/builds-v0/.tmpyIiTk8/lib/python3.13/site-packages/setuptools/config/_apply_pyprojecttoml.py:82: SetuptoolsDeprecationWarning: `project.license` as a TOML table is deprecated
+/home/adamoutler/.cache/uv/builds-v0/.tmpPNldMh/lib/python3.13/site-packages/setuptools/config/_apply_pyprojecttoml.py:82: SetuptoolsDeprecationWarning: `project.license` as a TOML table is deprecated
 !!
 
         ********************************************************************************
@@ -76,7 +76,7 @@ running install_egg_info
 Copying kvmd_mcp_thirdparty.egg-info to build/bdist.linux-x86_64/wheel/./kvmd_mcp_thirdparty-0.1.0-py3.13.egg-info
 running install_scripts
 creating build/bdist.linux-x86_64/wheel/kvmd_mcp_thirdparty-0.1.0.dist-info/WHEEL
-creating '/home/adamoutler/MeatloafBot/active-projects/kvmd-mcp-thirdparty/dist/.tmp-f6ij0r2e/kvmd_mcp_thirdparty-0.1.0-py3-none-any.whl' and adding 'build/bdist.linux-x86_64/wheel' to it
+creating '/home/adamoutler/MeatloafBot/active-projects/kvmd-mcp-thirdparty/dist/.tmp-ml1iroo6/kvmd_mcp_thirdparty-0.1.0-py3-none-any.whl' and adding 'build/bdist.linux-x86_64/wheel' to it
 adding 'kvmd_mcp/__init__.py'
 adding 'kvmd_mcp/admin_routes.py'
 adding 'kvmd_mcp/audit.py'

@@ -14,12 +14,12 @@ Archive:  dist/kvmd_mcp_thirdparty-0.1.0-py3-none-any.whl
      3914  2026-11-19 19:29   kvmd_mcp/mkconf.py
     22907  2026-11-19 19:02   kvmd_mcp/oauth_routes.py
      4408  2026-11-19 18:32   kvmd_mcp/scopes.py
-    11120  2026-11-19 19:29   kvmd_mcp/server.py
+    11739  2026-11-19 19:40   kvmd_mcp/server.py
     33081  2026-11-19 19:12   kvmd_mcp/tools.py
-     3992  2026-11-19 19:34   kvmd_mcp_thirdparty-0.1.0.dist-info/METADATA
-       91  2026-11-19 19:34   kvmd_mcp_thirdparty-0.1.0.dist-info/WHEEL
-       89  2026-11-19 19:34   kvmd_mcp_thirdparty-0.1.0.dist-info/entry_points.txt
-        9  2026-11-19 19:34   kvmd_mcp_thirdparty-0.1.0.dist-info/top_level.txt
-     1614  2026-11-19 19:34   kvmd_mcp_thirdparty-0.1.0.dist-info/RECORD
+     3992  2026-11-19 19:41   kvmd_mcp_thirdparty-0.1.0.dist-info/METADATA
+       91  2026-11-19 19:41   kvmd_mcp_thirdparty-0.1.0.dist-info/WHEEL
+       89  2026-11-19 19:41   kvmd_mcp_thirdparty-0.1.0.dist-info/entry_points.txt
+        9  2026-11-19 19:41   kvmd_mcp_thirdparty-0.1.0.dist-info/top_level.txt
+     1614  2026-11-19 19:41   kvmd_mcp_thirdparty-0.1.0.dist-info/RECORD
 ---------                     -------
-   220018                     20 files
+   220637                     20 files

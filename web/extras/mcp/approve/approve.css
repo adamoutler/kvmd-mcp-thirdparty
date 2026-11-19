@@ -1,0 +1,270 @@
+/* PiKVM MCP Code-Entry Approval UI Styles */
+
+:root {
+    --approve-bg: #1e1e1e;
+    --approve-card-bg: #282828;
+    --approve-card-border: #3c3c3c;
+    --approve-text-primary: #f0f0f0;
+    --approve-text-secondary: #aaaaaa;
+    --approve-primary-accent: #007acc;
+    --approve-primary-hover: #0098ff;
+    --approve-btn-secondary-bg: #383838;
+    --approve-btn-secondary-hover: #484848;
+    --approve-success-bg: #1e3a1e;
+    --approve-success-border: #2e6b2e;
+    --approve-success-text: #68d391;
+    --approve-error-bg: #3a1e1e;
+    --approve-error-border: #6b2e2e;
+    --approve-error-text: #fc8181;
+}
+
+*, *::before, *::after {
+    box-sizing: border-box;
+}
+
+html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    overflow-x: hidden;
+    background-color: var(--color-bg, var(--approve-bg));
+    color: var(--color-fg, var(--approve-text-primary));
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    line-height: 1.5;
+}
+
+.approve-body {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    min-height: 100vh;
+    padding: 16px;
+}
+
+.approve-container {
+    width: 100%;
+    max-width: 500px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+}
+
+.approve-header {
+    text-align: center;
+}
+
+.approve-title {
+    margin: 0;
+    font-size: 24px;
+    font-weight: 700;
+    letter-spacing: 0.5px;
+}
+
+.approve-subtitle {
+    margin: 6px 0 0 0;
+    font-size: 14px;
+    color: var(--approve-text-secondary);
+}
+
+.approve-card {
+    background-color: var(--approve-card-bg);
+    border: 1px solid var(--approve-card-border);
+    border-radius: 8px;
+    padding: 24px;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
+}
+
+.client-info {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding-bottom: 18px;
+    margin-bottom: 20px;
+    border-bottom: 1px solid var(--approve-card-border);
+}
+
+.info-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 13px;
+    gap: 12px;
+}
+
+.info-label {
+    color: var(--approve-text-secondary);
+    white-space: nowrap;
+}
+
+.info-value {
+    color: var(--approve-text-primary);
+    text-align: right;
+    word-break: break-all;
+}
+
+.text-mono {
+    font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, Courier, monospace;
+}
+
+.approve-form {
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+}
+
+.form-group {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.form-label {
+    font-size: 14px;
+    font-weight: 600;
+}
+
+.code-input {
+    width: 100%;
+    padding: 14px;
+    background-color: #1a1a1a;
+    border: 2px solid var(--approve-card-border);
+    border-radius: 6px;
+    color: #ffffff;
+    font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, Courier, monospace;
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: 2px;
+    text-align: center;
+    text-transform: uppercase;
+    transition: border-color 0.2s ease;
+}
+
+.code-input:focus {
+    outline: none;
+    border-color: var(--approve-primary-accent);
+}
+
+.code-input::placeholder {
+    color: #555555;
+    font-weight: 400;
+}
+
+.input-hint {
+    margin: 4px 0 0 0;
+    font-size: 12px;
+    color: var(--approve-text-secondary);
+}
+
+.timer-row {
+    text-align: center;
+    font-size: 12px;
+    color: var(--approve-text-secondary);
+}
+
+.status-banner {
+    padding: 12px 16px;
+    border-radius: 6px;
+    font-size: 14px;
+    text-align: center;
+    word-break: break-word;
+}
+
+.status-hidden {
+    display: none;
+}
+
+.status-success {
+    display: block;
+    background-color: var(--approve-success-bg);
+    border: 1px solid var(--approve-success-border);
+    color: var(--approve-success-text);
+}
+
+.status-error {
+    display: block;
+    background-color: var(--approve-error-bg);
+    border: 1px solid var(--approve-error-border);
+    color: var(--approve-error-text);
+}
+
+.form-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-top: 6px;
+}
+
+.btn {
+    display: inline-block;
+    padding: 12px 18px;
+    border-radius: 6px;
+    font-size: 14px;
+    font-weight: 600;
+    text-align: center;
+    text-decoration: none;
+    cursor: pointer;
+    border: none;
+    transition: background-color 0.2s ease;
+}
+
+.btn-primary {
+    background-color: var(--approve-primary-accent);
+    color: #ffffff;
+}
+
+.btn-primary:hover:not(:disabled) {
+    background-color: var(--approve-primary-hover);
+}
+
+.btn-primary:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+}
+
+.btn-secondary {
+    background-color: var(--approve-btn-secondary-bg);
+    color: var(--approve-text-primary);
+    border: 1px solid var(--approve-card-border);
+}
+
+.btn-secondary:hover {
+    background-color: var(--approve-btn-secondary-hover);
+}
+
+.approve-footer {
+    text-align: center;
+}
+
+.footer-link {
+    color: var(--approve-text-secondary);
+    font-size: 13px;
+    text-decoration: none;
+    transition: color 0.2s ease;
+}
+
+.footer-link:hover {
+    color: var(--approve-primary-hover);
+    text-decoration: underline;
+}
+
+/* Responsive adjustments */
+@media (max-width: 600px) {
+    .approve-body {
+        padding: 12px;
+    }
+
+    .approve-card {
+        padding: 18px 14px;
+    }
+
+    .approve-title {
+        font-size: 20px;
+    }
+
+    .code-input {
+        font-size: 17px;
+        padding: 12px 8px;
+        letter-spacing: 1px;
+    }
+}

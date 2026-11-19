@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PiKVM MCP - Authorize Agent Access</title>
+    <link rel="stylesheet" href="/share/css/vars.css">
+    <link rel="stylesheet" href="/share/css/main.css">
+    <link rel="stylesheet" href="/share/css/start.css">
+    <link rel="stylesheet" href="approve.css">
+    <script type="module" src="approve.js"></script>
+</head>
+<body class="approve-body">
+    <main class="approve-container">
+        <header class="approve-header">
+            <h1 class="approve-title">PiKVM MCP</h1>
+            <p class="approve-subtitle">Agent Capability Authorization</p>
+        </header>
+
+        <section class="approve-card">
+            <div class="client-info">
+                <div class="info-row">
+                    <span class="info-label">Client Application:</span>
+                    <strong id="client-name" class="info-value">Connecting Agent</strong>
+                </div>
+                <div class="info-row">
+                    <span class="info-label">Callback Target:</span>
+                    <span id="redirect-uri" class="info-value text-mono">Direct Connection</span>
+                </div>
+                <div class="info-row">
+                    <span class="info-label">Requested Scopes:</span>
+                    <span id="requested-scopes" class="info-value">All Scopes</span>
+                </div>
+            </div>
+
+            <form id="approve-form" class="approve-form" novalidate>
+                <div class="form-group">
+                    <label for="approval-code" class="form-label">Enter One-Time Approval Code:</label>
+                    <input 
+                        type="text" 
+                        id="approval-code" 
+                        name="approval-code" 
+                        class="code-input" 
+                        placeholder="XXXX-XXXX-XXXX" 
+                        maxlength="14" 
+                        autocomplete="off" 
+                        spellcheck="false"
+                        required
+                    >
+                    <p class="input-hint">Code is 12 characters (A-Z, 0-9) generated in the Admin Console.</p>
+                </div>
+
+                <div class="timer-row">
+                    <span id="expiry-timer" class="expiry-timer">Authorization window active</span>
+                </div>
+
+                <div id="status-message" class="status-banner status-hidden" role="alert"></div>
+
+                <div class="form-actions">
+                    <button type="submit" id="btn-authorize" class="btn btn-primary">Authorize</button>
+                    <a href="/extras/mcp/admin/" id="link-admin" class="btn btn-secondary">Open PiKVM MCP Plugin to Generate Code</a>
+                </div>
+            </form>
+        </section>
+
+        <footer class="approve-footer">
+            <a href="/extras/mcp/llms.txt" id="link-llms" class="footer-link">View PiKVM MCP Manual (llms.txt)</a>
+        </footer>
+    </main>
+</body>
+</html>

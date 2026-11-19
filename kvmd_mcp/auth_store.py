@@ -688,17 +688,13 @@ class AuthStore:
         self._approval_codes[code_hmac] = record
         return formatted
 
-    async def redeem_approval_code(
+    def redeem_approval_code_scopes(
         self,
         raw_code: str,
         remote_ip: str,
-        client_name: str = "",
-    ) -> str:
-        """Redeem a Crockford code, enforcing per-IP rate limits and atomic single-use pop."""
-        # 1. Check per-IP rate limit
+    ) -> tuple[tuple[str, ...], int, str]:
+        """Redeem a Crockford code returning its scopes, ttl_sec, and label."""
         self._rate_limiter.check_limit(remote_ip, max_failures=5)
-
-        # 2. Normalize code
         try:
             normalized = normalize_crockford_code(raw_code)
         except ValidationError:
@@ -709,29 +705,39 @@ class AuthStore:
             self._boot_secret, normalized.encode("ascii"), hashlib.sha256
         ).hexdigest()
 
-        # 3. Atomic single-use pop
         record = self._approval_codes.pop(code_hmac, None)
         now = time.time()
         if record is None or now >= record.expires_at:
             self._handle_code_failure(remote_ip)
             raise UnauthorizedError(reason="invalid_code")
 
-        # 4. Mint scoped oat token
+        return record.scopes, record.ttl_sec, record.label
+
+    async def redeem_approval_code(
+        self,
+        raw_code: str,
+        remote_ip: str,
+        client_name: str = "",
+    ) -> str:
+        """Redeem a Crockford code, enforcing per-IP rate limits and atomic single-use pop."""
+        scopes, ttl_sec, code_label = self.redeem_approval_code_scopes(raw_code, remote_ip)
+
         raw_token = f"{OAT_PREFIX}{secrets.token_urlsafe(32)}"
         token_hash = hashlib.sha256(raw_token.encode("ascii")).hexdigest()
         token_id = token_hash[:12]
         token_prefix = raw_token[:18] + "..."
+        now = time.time()
         now_iso = datetime.now(timezone.utc).isoformat()
-        expires_at = (now + record.ttl_sec) if record.ttl_sec > 0 else 0.0
+        expires_at = (now + ttl_sec) if ttl_sec > 0 else 0.0
 
         token_rec = TokenRecord(
             token_hash=token_hash,
             token_id=token_id,
             token_prefix=token_prefix,
             kind="oauth",
-            label=record.label or client_name or "Approved Agent",
+            label=code_label or client_name or "Approved Agent",
             client_id=client_name or "approval-code",
-            scopes=record.scopes,
+            scopes=scopes,
             created_at=now_iso,
             expires_at=expires_at,
             last_ip=remote_ip,
@@ -748,7 +754,7 @@ class AuthStore:
             token_id=token_id,
             client_label=token_rec.label,
             remote_ip=remote_ip,
-            detail={"token_id": token_id, "scopes": list(record.scopes)},
+            detail={"token_id": token_id, "scopes": list(scopes)},
         )
         return raw_token
 
@@ -877,6 +883,17 @@ class AuthStore:
         )
         self._oauth_requests[req_id] = record
         return record
+
+    def get_oauth_request(self, req_id: str) -> OAuthRequestRecord | None:
+        """Get pending OAuth request if not expired."""
+        req = self._oauth_requests.get(req_id)
+        if req is not None and time.time() < req.expires_at:
+            return req
+        return None
+
+    def get_client(self, client_id: str) -> ClientRecord | None:
+        """Get registered OAuth client."""
+        return self._clients.get(client_id)
 
     def approve_oauth_request(
         self,

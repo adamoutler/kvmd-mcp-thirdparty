@@ -190,6 +190,9 @@ class DualSocketServer:
         if admin_sock.exists():
             admin_sock.unlink()
 
+        # Initialize persistent AuthStore before starting socket listeners
+        await self.auth.initialize()
+
         # 1. Public App Runner
         self._public_runner = web.AppRunner(self.public_app)
         await self._public_runner.setup()

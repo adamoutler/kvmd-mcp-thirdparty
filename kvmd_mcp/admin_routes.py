@@ -669,6 +669,14 @@ def register_admin_routes(
 
     for method, path, handler_fn in endpoints:
         app.router.add_route(method, path, handler_fn)
+        if not path.startswith("/admin") and not path.startswith("/extras"):
+            for prefix in ("/admin", "/extras/mcp/admin"):
+                prefixed = f"{prefix}{path}" if path != "/" else f"{prefix}/"
+                if not any(
+                    r.get_info().get("path") == prefixed and r.method == method
+                    for r in app.router.routes()
+                ):
+                    app.router.add_route(method, prefixed, handler_fn)
 
 
 def create_admin_app(

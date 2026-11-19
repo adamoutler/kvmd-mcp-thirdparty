@@ -31,12 +31,12 @@ function escapeHtml(text) {
 function getApiPrefix() {
   const path = window.location.pathname;
   if (path.includes("/extras/mcp/admin")) {
-    return "/extras/mcp/admin";
+    return "/extras/mcp/admin/api";
   }
   if (path.includes("/admin")) {
-    return "/admin";
+    return "/admin/api";
   }
-  return "";
+  return "/api";
 }
 
 async function apiRequest(method, endpoint, body = null) {

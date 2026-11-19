@@ -1,0 +1,31 @@
+=== SHA256 CHECKSUMS ===
+968f196b0547107ca9e0615ccb8f5afb127bb30f5cc246e621342482a960cb5f  docs/wiki/Agent-Quickstart-and-llms-txt.md
+69837d98a5bbd76070f558b79d26aec88188023926572c93d14b93ac31cda4e7  docs/wiki/Architecture-and-Security.md
+b58948f41e05c31b9f8ac4661a0d4f35758c2e837925da0e36f3d0836f81eac9  docs/wiki/Authentication-OAuth-and-Bearer.md
+cbc06031ac87e2de6c099d014e138df958a1cc995146aee55c73fabbc8136f2a  docs/wiki/Capability-Scopes-and-MCP-Tools.md
+b9668ba93c9d0eb04558675dd6b6505f4f696d22d4963573d862a476d5d3de11  docs/wiki/Home.md
+c7e854d93a59bb1f3f14aec95ca9fb78135471c491312d4712ec1ea746632051  docs/wiki/Installation-and-Packaging.md
+629d2872e30fd5d583f9da18692fdd0a09a3f02331cb688aa085c17a69dbad60  docs/wiki/Sidebar.md
+a80d5076afe26db735509f7287940fa83387ba4049c8da879439663cbb181464  docs/wiki/Troubleshooting-and-Audit-Logs.md
+629d2872e30fd5d583f9da18692fdd0a09a3f02331cb688aa085c17a69dbad60  docs/wiki/_Sidebar.md
+9ba94f02f08bb5c2ceb18e88da677f8b5e54ce8d917217f626ec7884b2a71e2a  docs/wiki/images/wiki-admin-overview.png
+28336854a54bdb3a234251560774f6c0823eb27468d3919600a2411ced1d45b2  docs/wiki/images/wiki-approve-page.png
+1892c697a97b4098d7a2ba4a7de53407a1ec07377c6fa3be48fbbcb827309f48  docs/wiki/images/wiki-bearer-modal.png
+bed44a453e348eefa86c39e260fb32cca74b1bc97d16187e0306ed7dfed0828d  docs/wiki/images/wiki-live-clients-and-audit.png
+97bdea1464e8109f177538730039bc7147f41a273616c8843a03790f9fa198cb  docs/wiki/images/wiki-oauth-code.png
+9ba94f02f08bb5c2ceb18e88da677f8b5e54ce8d917217f626ec7884b2a71e2a  docs/wiki/images/wiki-scope-matrix.png
+45102e7a1ec504e24902bc2b49c0592c75f5a1ea8c0158ed5e64ea55d4e2380c  scripts/generate_wiki_screenshots.py
+eec609bee6233928288b18c3ab5821352208b3eb510f095dedfa57721ecd20bf  tests/test_wiki_docs.py
+
+=== LINE COUNTS ===
+   156 docs/wiki/Agent-Quickstart-and-llms-txt.md
+   159 docs/wiki/Architecture-and-Security.md
+   142 docs/wiki/Authentication-OAuth-and-Bearer.md
+   287 docs/wiki/Capability-Scopes-and-MCP-Tools.md
+    44 docs/wiki/Home.md
+   135 docs/wiki/Installation-and-Packaging.md
+    19 docs/wiki/Sidebar.md
+   111 docs/wiki/Troubleshooting-and-Audit-Logs.md
+    19 docs/wiki/_Sidebar.md
+   250 scripts/generate_wiki_screenshots.py
+   198 tests/test_wiki_docs.py

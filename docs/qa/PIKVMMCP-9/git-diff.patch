@@ -1,0 +1,1616 @@
+commit d0e6dfbfcae670a219eac6ddb1939bd3464d3e4e
+Author: Adam Outler <adamoutler@gmail.com>
+Date:   Thu Nov 19 14:54:12 2026 -0500
+
+    feat(wiki): add comprehensive project wiki documentation, diagrams, screenshots, and test suite (PIKVMMCP-9)
+
+diff --git a/docs/wiki/Agent-Quickstart-and-llms-txt.md b/docs/wiki/Agent-Quickstart-and-llms-txt.md
+new file mode 100644
+index 0000000..5c91508
+--- /dev/null
++++ b/docs/wiki/Agent-Quickstart-and-llms-txt.md
+@@ -0,0 +1,156 @@
++# Agent Quickstart and llms.txt Guide
++
++This guide describes how AI agents discover, authenticate with, and invoke tools on PiKVM appliances using `llms.txt` and Model Context Protocol endpoints.
++
++---
++
++## The Agent Guide (`llms.txt`)
++
++Every PiKVM running `kvmd-mcp-thirdparty` serves a dynamic system document at:
++- **Default Path**: `https://<pikvm>/extras/mcp/llms.txt`
++- **Dedicated Port 8443 Path**: `https://<pikvm>:8443/llms.txt`
++
++The document adheres to the standard `llms.txt` specification, providing agents with complete operational instructions, endpoint URLs, available tools, scope lists, and error protocols.
++
++### Agent Onboarding Workflow
++
++```mermaid
++flowchart TD
++    Start["Agent connects to PiKVM"] --> ReadDocs["Read https://<pikvm>/extras/mcp/llms.txt"]
++    ReadDocs --> CheckAuth{"Access Token Present?"}
++
++    CheckAuth -- Yes --> CallTool["Invoke Tool (POST /mcp)"]
++    CheckAuth -- No --> Register["Read OAuth Discovery & Register"]
++
++    Register --> RequestCode["Prompt User for One-Time Code"]
++    RequestCode --> Exchange["POST /oauth/token (Exchange Code)"]
++    Exchange --> CallTool
++
++    CallTool --> Result{"Response Status"}
++    Result -- 200 OK --> Success["Parse Tool Output"]
++    Result -- 401 (-32001) --> ReAuth["Token Revoked: Request New Code"]
++    Result -- 200 (-32003) --> ScopeDenied["Scope Denied: Prompt User to Grant Scope"]
++```
++
++---
++
++## Client Integration Examples
++
++### 1. Claude Desktop (`claude_desktop_config.json`)
++Add the PiKVM server to your Claude Desktop configuration file (`~/.config/Claude/claude_desktop_config.json` on Linux or `~/Library/Application Support/Claude/claude_desktop_config.json` on macOS):
++
++```json
++{
++  "mcpServers": {
++    "pikvm": {
++      "url": "https://pikvm.local/extras/mcp/mcp",
++      "headers": {
++        "Authorization": "Bearer pikvm_mcp_bat_your_static_token_here"
++      }
++    }
++  }
++}
++```
++
++### 2. Cursor IDE / Antigravity
++In your IDE settings or MCP configuration file:
++- **Server Name**: `pikvm`
++- **Transport Type**: `HTTP` or `SSE`
++- **Server URL**: `https://pikvm.local/extras/mcp/mcp`
++- **Headers**:
++  - `Authorization`: `Bearer pikvm_mcp_oat_your_token_here`
++
++### 3. Custom Python Client (Streamable HTTP)
++
++```python
++import httpx
++import json
++
++BASE_URL = "https://pikvm.local/extras/mcp/mcp"
++TOKEN = "pikvm_mcp_oat_your_token_here"
++
++headers = {
++    "Authorization": f"Bearer {TOKEN}",
++    "Content-Type": "application/json",
++}
++
++# 1. Initialize MCP Session
++init_payload = {
++    "jsonrpc": "2.0",
++    "id": 1,
++    "method": "initialize",
++    "params": {
++        "protocolVersion": "2025-03-26",
++        "capabilities": {},
++        "clientInfo": {"name": "Python Automation Client", "version": "1.0"},
++    },
++}
++
++with httpx.Client(verify=True) as client:
++    resp = client.post(BASE_URL, json=init_payload, headers=headers)
++    session_id = resp.headers.get("Mcp-Session-Id")
++    if session_id:
++        headers["Mcp-Session-Id"] = session_id
++
++    # 2. Capture Screenshot
++    tool_payload = {
++        "jsonrpc": "2.0",
++        "id": 2,
++        "method": "tools/call",
++        "params": {
++            "name": "pikvm_screenshot",
++            "arguments": {"format": "jpeg"},
++        },
++    }
++    tool_resp = client.post(BASE_URL, json=tool_payload, headers=headers)
++    print("Screenshot Result:", tool_resp.json())
++```
++
++---
++
++## Error Handling Protocols for AI Agents
++
++The daemon maps security violations to standardized JSON-RPC 2.0 error responses. Automated agents must inspect these error codes and follow these protocols:
++
++### 1. Token Missing or Revoked (`HTTP 401`, Code `-32001`)
++
++When a token is absent, malformed, expired, or revoked by an administrator, the server responds with:
++- **HTTP Status**: `401 Unauthorized`
++- **Header**: `WWW-Authenticate: Bearer realm="kvmd-mcp", error="invalid_token", error_description="Token revoked at <timestamp>", resource_metadata="..."`
++- **JSON-RPC Body**:
++  ```json
++  {
++    "jsonrpc": "2.0",
++    "id": 1,
++    "error": {
++      "code": -32001,
++      "message": "Access token was revoked by the PiKVM administrator at 2026-11-19T14:45:10Z. Ask the user to issue a new approval code."
++    }
++  }
++  ```
++
++**Agent Protocol**:
++Do not retry the failed request in a loop. Halt execution, notify the user that access was revoked, and request a fresh one-time approval code from `/extras/mcp/admin/`.
++
++### 2. Scope Denied (`HTTP 200`, Code `-32003`)
++
++When an agent invokes a tool that requires a capability scope not granted to its access token, the server denies the call:
++- **HTTP Status**: `200 OK`
++- **JSON-RPC Body**:
++  ```json
++  {
++    "jsonrpc": "2.0",
++    "id": 2,
++    "error": {
++      "code": -32003,
++      "message": "Scope 'atx' denied for tool 'pikvm_atx_power'. Granted scopes: ['vision', 'mouse', 'keyboard']",
++      "data": {
++        "required_scope": "atx",
++        "granted_scopes": ["vision", "mouse", "keyboard"]
++      }
++    }
++  }
++  ```
++
++**Agent Protocol**:
++Inform the operator: "The requested operation requires the 'atx' (Power & Reset) scope. Please enable the 'Power & Reset (ATX)' checkbox in the PiKVM Admin Console and reissue the approval code."
+diff --git a/docs/wiki/Architecture-and-Security.md b/docs/wiki/Architecture-and-Security.md
+new file mode 100644
+index 0000000..ecb6e40
+--- /dev/null
++++ b/docs/wiki/Architecture-and-Security.md
+@@ -0,0 +1,159 @@
++# Architecture and Security Specification
++
++The `kvmd-mcp-thirdparty` daemon is engineered with defense-in-depth principles to provide physical hardware control to AI agents without exposing system credentials, administrative interfaces, or root privileges.
++
++---
++
++## 4-Layer Acyclic Architecture
++
++The software architecture strictly enforces unidirectional downward dependencies across 4 isolated layers:
++
++```mermaid
++flowchart TD
++    subgraph L3["Layer 3: Presentation, Sockets & Packaging"]
++        Server["kvmd_mcp.server (Dual Sockets)"]
++        Mkconf["kvmd_mcp.mkconf (Port 8443 Config)"]
++        AdminUI["web/extras/mcp/admin (Admin SPA)"]
++        ApproveUI["web/extras/mcp/approve (Approval UI)"]
++    end
++
++    subgraph L2["Layer 2: Protocol Handlers & Web Routes"]
++        McpEngine["kvmd_mcp.mcp_protocol (HTTP & SSE)"]
++        OAuthRoutes["kvmd_mcp.oauth_routes (RFC 8414 & DCR)"]
++        AdminRoutes["kvmd_mcp.admin_routes (SO_PEERCRED API)"]
++        LlmsTxt["kvmd_mcp.llms_txt (Agent Docs)"]
++        ToolRegistry["kvmd_mcp.tools (33 Tool Handlers)"]
++    end
++
++    subgraph L1["Layer 1: Core Domain & Upstream Clients"]
++        AuthStore["kvmd_mcp.auth_store (Tokens & Codes)"]
++        KvmdClient["kvmd_mcp.kvmd_client (SSRF Guard & Socket)"]
++    end
++
++    subgraph L0["Layer 0: Scaffolding, Configuration & Audit"]
++        Config["kvmd_mcp.config (Frozen ServerConfig)"]
++        Errors["kvmd_mcp.errors (Typed Hierarchy)"]
++        Scopes["kvmd_mcp.scopes (12 Scope Catalog)"]
++        Logging["kvmd_mcp.logging (Sanitized Logging)"]
++        Audit["kvmd_mcp.audit (Ring-Buffered AuditBus)"]
++    end
++
++    L3 --> L2
++    L2 --> L1
++    L1 --> L0
++```
++
++### Architectural Layer Responsibilities
++- **Layer 3 (Presentation & Packaging)**: Binds the two physical Unix domain sockets, configures optional TLS port 8443 via Nginx, and serves the static HTML/CSS/JS user interfaces.
++- **Layer 2 (Protocol Handlers & Web Routes)**: Implements Streamable HTTP (`/mcp`) and Legacy SSE (`/sse`) transports, validates Origin headers against DNS rebinding, handles OAuth 2.1 authorization flows, and executes tool calls against granted scopes.
++- **Layer 1 (Core Domain & Upstream Clients)**: Manages SHA-256 hashed token records, Crockford base32 approval codes, rate limiting buckets, and the async Unix-socket client communicating with upstream `/run/kvmd/kvmd.sock`.
++- **Layer 0 (Foundation & Audit)**: Houses immutable configuration dataclasses, the typed exception hierarchy, capability scope definitions, log sanitization filters, and the non-blocking ring-buffered `AuditBus`.
++
++---
++
++## Physical Dual Unix Socket Isolation
++
++Rather than relying on application-level routing filters, the daemon creates two physically separated Unix domain sockets in `/run/kvmd-mcp/`:
++
++```mermaid
++flowchart LR
++    subgraph External["External Network Requests"]
++        ClientAgent["AI Agent (Bearer Token)"]
++        AdminBrowser["Operator Browser (PiKVM Login)"]
++    end
++
++    subgraph NginxProxy["Nginx Reverse Proxy"]
++        NginxPort443["Port 443 (/extras/mcp)"]
++        NginxPort8443["Port 8443 (/mcp)"]
++    end
++
++    subgraph Sockets["Daemon Sockets (/run/kvmd-mcp/)"]
++        McpSock["mcp.sock (Mode 0660, kvmd-nginx)"]
++        AdminSock["admin.sock (Mode 0660, kvmd-nginx)"]
++    end
++
++    subgraph Daemons["Hardware Daemons"]
++        McpDaemon["kvmd-mcp Daemon"]
++        KvmdSock["/run/kvmd/kvmd.sock (PiKVM Hardware)"]
++    end
++
++    ClientAgent -->|HTTPS| NginxPort443
++    ClientAgent -->|HTTPS| NginxPort8443
++    AdminBrowser -->|HTTPS Basic Auth| NginxPort443
++
++    NginxPort443 -->|Public MCP & OAuth| McpSock
++    NginxPort8443 -->|Public MCP & OAuth| McpSock
++    NginxPort443 -->|Admin Proxy auth_request| AdminSock
++
++    McpSock --> McpDaemon
++    AdminSock --> McpDaemon
++    McpDaemon -->|SO_PEERCRED kvmd-selfauth| KvmdSock
++```
++
++### Socket Boundary Guarantees
++1. **Public MCP Socket (`mcp.sock`)**:
++   - Mode `0o660`, owned by user `kvmd-mcp` and group `kvmd-nginx`.
++   - Mounts public discovery endpoints (`/.well-known/*`), `llms.txt`, OAuth 2.1 endpoints (`/oauth/*`), the user approval UI (`/approve`), and the MCP protocol engine (`/mcp`, `/sse`, `/messages`).
++   - Administrative routes (`/admin/*`, token minting, revocation, audit logs) are structurally absent from the router on this socket. An agent exploiting routing bugs or path traversal cannot reach admin functions over `mcp.sock`.
++2. **Hardened Admin Socket (`admin.sock`)**:
++   - Mode `0o660`, owned by user `kvmd-mcp` and group `kvmd-nginx`.
++   - Accessible only through Nginx proxying protected by PiKVM core authentication (`auth_request /auth_check;`).
++   - The daemon inspects caller process credentials via kernel `SO_PEERCRED` socket options to verify the connecting client UID matches `root`, `kvmd`, or `kvmd-nginx`.
++   - Requires custom header `X-KVMD-MCP: 1` on all administrative state mutations to eliminate Cross-Site Request Forgery (CSRF).
++
++---
++
++## Storage & Read-Only Root Filesystem Security
++
++PiKVM hardware appliances run on Arch Linux ARM with a read-only root filesystem (`/`) to prevent SD card corruption during sudden power loss.
++
++- **Token Persistence**: Stored in `/var/lib/kvmd-mcp/tokens.json`, mapped through systemd `StateDirectory=kvmd-mcp` or the persistent partition managed by `kvmd-pst`.
++- **Zero Cleartext Tokens**: Access tokens are generated with 256 bits of cryptographically secure entropy (`secrets.token_urlsafe(32)`) prefixed with `pikvm_mcp_oat_` (OAuth) or `pikvm_mcp_bat_` (Static Bearer). The daemon computes the SHA-256 digest of the token upon issuance and stores only the hex digest. Raw tokens never touch disk storage.
++- **Ephemeral Codes**: One-Time Approval Codes are stored purely in mutable memory with a strict 300-second time-to-live (TTL) and are destroyed immediately upon exchange or expiration.
++
++---
++
++## Upstream SSRF Guard for Virtual Media
++
++Virtual Media allows remote ISO or disk image downloads via the `pikvm_msd_upload_url` tool. To protect the internal network, `validate_remote_msd_url` performs strict multi-step validation:
++
++1. **Protocol Check**: Only `http://` and `https://` schemes are permitted. Schemes like `file://`, `gopher://`, or `ftp://` are rejected.
++2. **Credential Blocking**: URLs containing embedded userinfo (`http://user:pass@host/`) are unconditionally rejected.
++3. **DNS Resolution & IP Analysis**: The hostname is resolved to all associated IPv4 and IPv6 addresses. Every resolved address is evaluated against:
++   - Loopback (`127.0.0.0/8`, `::1`)
++   - Private networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`)
++   - Link-local addresses (`169.254.0.0/16`, `fe80::/10`)
++   - Multicast (`224.0.0.0/4`, `ff00::/8`)
++   - Unique Local IPv6 Addresses (`fc00::/7`)
++   - IPv4-mapped IPv6 addresses (`::ffff:127.0.0.1`, `::ffff:192.168.1.1`)
++   - Reserved, unspecified, and carrier-grade NAT blocks.
++4. **Security Audit**: Any rejected URL triggers an immediate `SECURITY_BLOCK` audit entry on the `AuditBus`.
++
++---
++
++## HID Stuck-Key Failsafe Reset
++
++When an AI agent controls keyboard and mouse inputs, connection loss or token revocation while a key or mouse button is held down could leave the target computer in an unusable state (e.g. held Shift, Alt, or Ctrl key).
++
++- **Automated Failsafe**: Whenever an active token is revoked by an administrator or an active SSE stream terminates abruptly, the daemon executes `reset_hid_failsafe()`.
++- **Action**: Issues a best-effort `POST /hid/reset` request to `/run/kvmd/kvmd.sock`, releasing all active keyboard key scancodes and resetting mouse button states.
++- **Audit Trace**: Publishes an `HID_FAILSAFE_RESET` event to the `AuditBus` with execution timestamp and success status.
++
++---
++
++## Systemd Process Sandboxing
++
++The daemon service unit (`kvmd-mcp.service`) runs under strict systemd security sandboxing directives:
++
++| Directive | Configured Value | Security Purpose |
++| :--- | :--- | :--- |
++| `User` | `kvmd-mcp` | Dedicated unprivileged system user |
++| `Group` | `kvmd-nginx` | Socket group access with Nginx |
++| `SupplementaryGroups` | `kvmd kvmd-selfauth kvmd-pst` | Hardware socket and persistence access |
++| `NoNewPrivileges` | `yes` | Prevents privilege escalation via setuid binaries |
++| `ProtectSystem` | `strict` | Mounts entire filesystem read-only |
++| `ProtectHome` | `yes` | Denies access to `/home`, `/root`, and `/run/user` |
++| `PrivateTmp` | `yes` | Isolates `/tmp` inside a private mount namespace |
++| `CapabilityBoundingSet` | (empty) | Drops all Linux kernel capabilities |
++| `RuntimeDirectory` | `kvmd-mcp` (0750) | Creates `/run/kvmd-mcp/` with restricted access |
++| `StateDirectory` | `kvmd-mcp` (0700) | Creates `/var/lib/kvmd-mcp/` restricted to daemon UID |
+diff --git a/docs/wiki/Authentication-OAuth-and-Bearer.md b/docs/wiki/Authentication-OAuth-and-Bearer.md
+new file mode 100644
+index 0000000..d03ddd6
+--- /dev/null
++++ b/docs/wiki/Authentication-OAuth-and-Bearer.md
+@@ -0,0 +1,142 @@
++# Authentication: OAuth 2.1 and Static Bearer Tokens
++
++The `kvmd-mcp-thirdparty` daemon implements two authentication mechanisms:
++1. **Bidirectional OAuth 2.1 with One-Time Code Approval (Recommended)**
++2. **Static Bearer Token Fallback (Not Recommended, for Legacy Clients)**
++
++---
++
++## Method 1: Bidirectional OAuth 2.1 (Recommended)
++
++Bidirectional OAuth 2.1 allows AI agents to onboard dynamically without requiring operators to manually copy long-lived cryptographic secrets into agent configuration files.
++
++```mermaid
++sequenceDiagram
++    autonumber
++    participant Agent as "AI Agent"
++    participant Discovery as "RFC 8414 Discovery"
++    participant Admin as "PiKVM Operator"
++    participant AdminUI as "Admin Console (/admin/)"
++    participant ApproveUI as "Approve UI (/approve)"
++    participant McpServer as "kvmd-mcp Daemon"
++
++    Agent->>Discovery: GET /.well-known/oauth-authorization-server
++    Discovery-->>Agent: Metadata (token_endpoint, grant_types)
++    Agent->>McpServer: POST /oauth/register (Dynamic Client Registration)
++    McpServer-->>Agent: client_id
++
++    Admin->>AdminUI: Select Capability Scopes
++    Admin->>AdminUI: Click "Generate Approval Code"
++    AdminUI->>McpServer: POST /admin/api/approval-code
++    McpServer-->>AdminUI: 8-char code (e.g. 7X89-H4KP)
++    AdminUI-->>Admin: Display One-Time Code (300s TTL)
++
++    alt Path A: Browser Authorization
++        Admin->>ApproveUI: Navigate to /extras/mcp/approve
++        Admin->>ApproveUI: Enter Code & Click "Authorize"
++        ApproveUI->>McpServer: POST /oauth/approve
++        McpServer-->>Agent: Authorization Code via redirect_uri
++        Agent->>McpServer: POST /oauth/token (code + PKCE verifier)
++    else Path B: Headless Chat Exchange
++        Admin-->>Agent: Paste Code into Agent Chat Window
++        Agent->>McpServer: POST /oauth/token (grant_type: approval_code)
++    end
++
++    McpServer-->>Agent: Access Token (pikvm_mcp_oat_...)
++```
++
++### Step 1: Administrator Generates Approval Code
++1. Open the PiKVM MCP Admin Console at `https://<pikvm>/extras/mcp/admin/`.
++2. Select the specific capability scopes required by the agent (e.g. `vision`, `mouse`, `keyboard`, `atx`).
++3. Click **Generate Approval Code**.
++4. The system produces an 8-character Crockford base32 code with a 300-second expiration:
++
++![One-Time Approval Code](images/wiki-oauth-code.png)
++
++### Step 2: Code Authorization
++
++#### Path A: Browser Authorization Flow
++If the agent opened a local callback server (e.g. `http://127.0.0.1:8080/callback`) or redirected the operator:
++1. Navigate to `https://<pikvm>/extras/mcp/approve`.
++2. Enter or paste the 8-character code.
++3. Review the requested client name and granted scopes.
++4. Click **Authorize Agent Access**. The browser redirects back to the agent with the authorization code.
++
++![User Approval UI](images/wiki-approve-page.png)
++
++#### Path B: Headless Chat Exchange Flow
++If the agent is running in a headless CLI environment (e.g. Claude Code over SSH or Cursor terminal):
++1. Provide the 8-character code directly to the agent in the chat prompt.
++2. The agent executes a single POST request to `/oauth/token`:
++   ```bash
++   curl -X POST https://<pikvm>/extras/mcp/oauth/token \
++     -H "Content-Type: application/json" \
++     -d '{
++       "grant_type": "urn:pikvm:params:oauth:grant-type:approval_code",
++       "code": "7X89-H4KP",
++       "client_name": "Claude Code Terminal"
++     }'
++   ```
++3. The server responds with the minted access token:
++   ```json
++   {
++     "access_token": "pikvm_mcp_oat_1a2b3c4d5e6f...",
++     "token_type": "Bearer",
++     "expires_in": 86400,
++     "scope": "vision mouse keyboard atx"
++   }
++   ```
++
++---
++
++## Method 2: Static Bearer Token Fallback (Not Recommended)
++
++Static bearer tokens are long-lived shared secrets intended only for desktop AI clients that do not yet support OAuth 2.1 code exchange or dynamic client registration.
++
++### Security Warning
++Static tokens present security risks:
++- They do not expire automatically unless a TTL is set.
++- If committed to source control or exposed in logs, they grant ongoing physical hardware access until manually revoked.
++
++### Minting a Static Bearer Token
++1. In the Admin Console, scroll down to the **Static Bearer Token Fallback** section.
++2. Click **Show Generator** to expand the drawer.
++3. Review the warning notification.
++4. Select the desired scopes and enter a descriptive client label (e.g. "Workstation Desktop Client").
++5. Click **Generate Static Bearer Token**.
++6. The token is revealed in a modal dialog:
++
++![Static Bearer Warning and Reveal Modal](images/wiki-bearer-modal.png)
++
++7. **Copy the token immediately**. The server hashes the token using SHA-256 before storage and cannot display the cleartext secret again.
++
++### Client Configuration (`mcpServers`)
++Configure the token in your client configuration file (e.g. `claude_desktop_config.json` or Cursor settings):
++
++```json
++{
++  "mcpServers": {
++    "pikvm": {
++      "url": "https://pikvm.local/extras/mcp/mcp",
++      "headers": {
++        "Authorization": "Bearer pikvm_mcp_bat_7g8h9i0j..."
++      }
++    }
++  }
++}
++```
++
++---
++
++## Real-Time Revocation & Stream Teardown
++
++Administrators retain unconditional authority to terminate access immediately:
++
++1. In the Admin Console, locate the client in the **Active Connected Clients** table.
++2. Click the red **Revoke** button next to the client record.
++3. The server performs the following actions within 1.0 second:
++   - Deletes the token record from active storage.
++   - Publishes a `TOKEN_REVOKED` event to the `AuditBus`.
++   - Closes any active Streamable HTTP or Legacy SSE streams associated with the token.
++   - Executes `reset_hid_failsafe()` to release any held keyboard keys or mouse buttons.
++   - Subsequent requests with the revoked token receive HTTP 401 with JSON-RPC error code `-32001` indicating revocation timestamp.
+diff --git a/docs/wiki/Capability-Scopes-and-MCP-Tools.md b/docs/wiki/Capability-Scopes-and-MCP-Tools.md
+new file mode 100644
+index 0000000..852761b
+--- /dev/null
++++ b/docs/wiki/Capability-Scopes-and-MCP-Tools.md
+@@ -0,0 +1,287 @@
++# Capability Scopes and MCP Tools Specification
++
++The `kvmd-mcp-thirdparty` daemon implements a fine-grained capability scope model. Tools are exposed to an AI agent if and only if the agent's access token includes the corresponding capability scope.
++
++![12-Scope Capability Matrix](images/wiki-scope-matrix.png)
++
++---
++
++## The 12 Canonical Capability Scopes
++
++| Scope Slug | Title | Description | Implies | Default Checked |
++| :--- | :--- | :--- | :--- | :--- |
++| `vision` | Video Stream & Screenshots | Capture frame buffer snapshots and inspect video stream state | None | Yes |
++| `ocr` | Screen OCR | Extract optical character text and bounding boxes from current frame | None | Yes |
++| `mouse` | Mouse Control | Absolute mouse movements, button clicks, drags, and wheel scrolls | None | Yes |
++| `keyboard` | Keyboard Input | Keystroke scancodes, key combinations, and text typing sequences | None | Yes |
++| `touch` | Touch Input | Emulate single and multi-touch gestures and coordinate events | None | Yes |
++| `atx` | Power & Reset (ATX) | Control ATX power button, reset button, and read hardware state | None | Yes |
++| `msd_ro` | Virtual Media (Read-Only) | Mount and inspect read-only virtual CD-ROM and USB flash drives | None | Yes |
++| `msd_rwd` | Virtual Media (Read-Write / Download) | Mount read-write images, upload disk images, and download from URLs | `msd_ro` | Yes |
++| `gpio` | GPIO Channels | Inspect and trigger configured GPIO pins and relays | None | Yes |
++| `switch` | HDMI / USB Switches | Select active HDMI video inputs and USB matrix routes | None | Yes |
++| `hid_config` | HID Configuration | Configure keyboard and mouse emulation parameters and jiggler | None | Yes |
++| `system` | PiKVM System Health | Inspect host metrics, version, temperature, and daemon state | None | Yes |
++
++---
++
++## Complete Catalog of 33 MCP Tools
++
++### 1. Vision Tools (Scope: `vision`)
++
++- **`pikvm_screenshot`**
++  - **Required Scope**: `vision`
++  - **Description**: Capture a single frame buffer snapshot from the PiKVM video stream. Returns image data as base64 JPEG.
++  - **Parameters**:
++    - `format` (string, optional, enum: `["jpeg"]`): Output image format.
++- **`pikvm_video_state`**
++  - **Required Scope**: `vision`
++  - **Description**: Inspect current video streamer state, resolution, frame rate, and signal presence.
++  - **Parameters**: None.
++
++### 2. Screen OCR Tools (Scope: `ocr`)
++
++- **`pikvm_ocr`**
++  - **Required Scope**: `ocr`
++  - **Description**: Extract visible text and bounding box coordinates from the current screen frame buffer using Tesseract OCR.
++  - **Parameters**: None.
++
++### 3. Mouse Tools (Scope: `mouse`)
++
++- **`pikvm_mouse_move`**
++  - **Required Scope**: `mouse`
++  - **Description**: Move mouse cursor to coordinates. Supports absolute pixel coordinates `(x, y)` scaled via `(width, height)` or relative offsets `(to_x, to_y)`.
++  - **Parameters**:
++    - `x` (integer, optional): Target X pixel coordinate.
++    - `y` (integer, optional): Target Y pixel coordinate.
++    - `width` (integer, optional): Screen width in pixels for coordinate mapping.
++    - `height` (integer, optional): Screen height in pixels for coordinate mapping.
++    - `to_x` (integer, optional): Relative delta X coordinate.
++    - `to_y` (integer, optional): Relative delta Y coordinate.
++- **`pikvm_mouse_click`**
++  - **Required Scope**: `mouse`
++  - **Description**: Click or double-click a mouse button at the current cursor position.
++  - **Parameters**:
++    - `button` (string, enum: `["left", "right", "middle", "up", "down"]`): Mouse button to click.
++    - `double` (boolean, optional): Perform a double click if true.
++- **`pikvm_mouse_scroll`**
++  - **Required Scope**: `mouse`
++  - **Description**: Send vertical or horizontal mouse wheel scroll increments.
++  - **Parameters**:
++    - `delta_y` (integer, optional): Vertical scroll amount (positive=up, negative=down).
++    - `delta_x` (integer, optional): Horizontal scroll amount (positive=right, negative=left).
++- **`pikvm_mouse_drag`**
++  - **Required Scope**: `mouse`
++  - **Description**: Perform a drag-and-drop gesture from start to end pixel coordinates with left mouse button held.
++  - **Parameters**:
++    - `start_x` (integer): Starting X pixel coordinate.
++    - `start_y` (integer): Starting Y pixel coordinate.
++    - `end_x` (integer): Ending X pixel coordinate.
++    - `end_y` (integer): Ending Y pixel coordinate.
++    - `width` (integer): Screen width in pixels.
++    - `height` (integer): Screen height in pixels.
++    - `steps` (integer, optional): Intermediate interpolation steps (default 5).
++
++### 4. Keyboard Tools (Scope: `keyboard`)
++
++- **`pikvm_keyboard_type`**
++  - **Required Scope**: `keyboard`
++  - **Description**: Type a string of text sequentially using the upstream keyboard scancode engine.
++  - **Parameters**:
++    - `text` (string): Text string to type.
++    - `delay_ms` (integer, optional): Delay between keystrokes in milliseconds.
++- **`pikvm_keyboard_key`**
++  - **Required Scope**: `keyboard`
++  - **Description**: Press, release, or tap an individual keyboard key by name.
++  - **Parameters**:
++    - `key` (string): Key name (e.g. `Enter`, `Escape`, `Backspace`, `Tab`, `Space`, `F1`..`F12`).
++    - `state` (string, enum: `["click", "press", "release"]`): Keystroke operation.
++- **`pikvm_keyboard_shortcut`**
++  - **Required Scope**: `keyboard`
++  - **Description**: Send a key combination shortcut (e.g. `Control_L+Alt_L+Delete`).
++  - **Parameters**:
++    - `keys` (array of strings): Keys pressed simultaneously and released in reverse order.
++- **`pikvm_hid_reset`**
++  - **Required Scope**: `keyboard`
++  - **Description**: Reset all active keyboard scancodes and release held keys immediately.
++  - **Parameters**: None.
++
++### 5. Touch Input Tools (Scope: `touch`)
++
++- **`pikvm_touch_tap`**
++  - **Required Scope**: `touch`
++  - **Description**: Synthesize a touch tap at pixel coordinates on touchscreens configured with USB Absolute Pointer.
++  - **Parameters**:
++    - `x` (integer): Target X pixel coordinate.
++    - `y` (integer): Target Y pixel coordinate.
++    - `width` (integer): Display width in pixels.
++    - `height` (integer): Display height in pixels.
++- **`pikvm_touch_long_press`**
++  - **Required Scope**: `touch`
++  - **Description**: Synthesize a touch-and-hold gesture at pixel coordinates for a specified duration.
++  - **Parameters**:
++    - `x` (integer): Target X pixel coordinate.
++    - `y` (integer): Target Y pixel coordinate.
++    - `width` (integer): Display width in pixels.
++    - `height` (integer): Display height in pixels.
++    - `duration_sec` (number, optional): Press hold duration in seconds (default 1.0).
++- **`pikvm_touch_swipe`**
++  - **Required Scope**: `touch`
++  - **Description**: Synthesize a touch swipe gesture from starting coordinates to ending coordinates.
++  - **Parameters**:
++    - `start_x` (integer): Start X pixel coordinate.
++    - `start_y` (integer): Start Y pixel coordinate.
++    - `end_x` (integer): End X pixel coordinate.
++    - `end_y` (integer): End Y pixel coordinate.
++    - `width` (integer): Display width in pixels.
++    - `height` (integer): Display height in pixels.
++    - `steps` (integer, optional): Intermediate interpolation steps (default 10).
++    - `duration_sec` (number, optional): Total swipe duration in seconds (default 0.3).
++
++### 6. ATX Power Tools (Scope: `atx`)
++
++- **`pikvm_atx_state`**
++  - **Required Scope**: `atx`
++  - **Description**: Inspect physical host ATX power status and front panel LED state.
++  - **Parameters**: None.
++- **`pikvm_atx_power`**
++  - **Required Scope**: `atx`
++  - **Description**: Perform an ATX power operation.
++  - **Parameters**:
++    - `action` (string, enum: `["on", "off", "off_hard", "reset_hard"]`): Power operation.
++    - `wait` (boolean, optional): Wait for state transition before returning.
++- **`pikvm_atx_click`**
++  - **Required Scope**: `atx`
++  - **Description**: Press an ATX front panel button.
++  - **Parameters**:
++    - `button` (string, enum: `["power", "power_long", "reset"]`): Front panel button.
++    - `wait` (boolean, optional): Wait for button release.
++
++### 7. Virtual Media Read-Only Tools (Scope: `msd_ro`)
++
++- **`pikvm_msd_state`**
++  - **Required Scope**: `msd_ro`
++  - **Description**: Inspect Virtual Media drive status, connected media, and read-only flags.
++  - **Parameters**: None.
++- **`pikvm_msd_select_ro`**
++  - **Required Scope**: `msd_ro`
++  - **Description**: Mount a virtual media image strictly in read-only mode (`rw=0` hard-forced).
++  - **Parameters**:
++    - `image` (string): Image name on the PiKVM storage partition.
++- **`pikvm_msd_connect`**
++  - **Required Scope**: `msd_ro`
++  - **Description**: Connect or disconnect the virtual drive from the target host USB bus.
++  - **Parameters**:
++    - `connected` (boolean): USB attachment state.
++
++### 8. Virtual Media Read-Write & Download Tools (Scope: `msd_rwd`)
++
++- **`pikvm_msd_upload_url`**
++  - **Required Scope**: `msd_rwd`
++  - **Description**: Download a remote ISO or disk image to PiKVM storage. Guarded by strict SSRF validation.
++  - **Parameters**:
++    - `url` (string): Remote HTTP or HTTPS image URL.
++    - `name` (string, optional): Target filename on storage.
++- **`pikvm_msd_upload_base64`**
++  - **Required Scope**: `msd_rwd`
++  - **Description**: Upload disk image content encoded as base64.
++  - **Parameters**:
++    - `name` (string): Image filename.
++    - `data` (string): Base64 encoded payload.
++- **`pikvm_msd_select_rw`**
++  - **Required Scope**: `msd_rwd`
++  - **Description**: Mount a virtual media image in read-write mode.
++  - **Parameters**:
++    - `image` (string): Image filename.
++- **`pikvm_msd_remove`**
++  - **Required Scope**: `msd_rwd`
++  - **Description**: Delete a virtual media image from PiKVM storage.
++  - **Parameters**:
++    - `image` (string): Image filename to delete.
++- **`pikvm_msd_reset`**
++  - **Required Scope**: `msd_rwd`
++  - **Description**: Reset Virtual Media drive subsystem.
++  - **Parameters**: None.
++
++### 9. GPIO Tools (Scope: `gpio`)
++
++- **`pikvm_gpio_state`**
++  - **Required Scope**: `gpio`
++  - **Description**: Inspect the status of configured GPIO input and output channels.
++  - **Parameters**: None.
++- **`pikvm_gpio_switch`**
++  - **Required Scope**: `gpio`
++  - **Description**: Set state on a configured GPIO output channel.
++  - **Parameters**:
++    - `channel` (string): GPIO channel identifier.
++    - `state` (boolean): Target pin state.
++- **`pikvm_gpio_pulse`**
++  - **Required Scope**: `gpio`
++  - **Description**: Send a pulse signal of specified duration to a GPIO output channel.
++  - **Parameters**:
++    - `channel` (string): GPIO channel identifier.
++    - `delay_ms` (integer, optional): Pulse duration in milliseconds.
++
++### 10. Switch Tools (Scope: `switch`)
++
++- **`pikvm_switch_state`**
++  - **Required Scope**: `switch`
++  - **Description**: Inspect video input and USB matrix switch routes.
++  - **Parameters**: None.
++- **`pikvm_switch_select_port`**
++  - **Required Scope**: `switch`
++  - **Description**: Switch active input port on an attached video or USB switch matrix.
++  - **Parameters**:
++    - `port` (integer): Port index to activate.
++- **`pikvm_switch_atx`**
++  - **Required Scope**: `switch`
++  - **Description**: Trigger ATX power action on a multi-port switch target.
++  - **Parameters**:
++    - `port` (integer): Port index.
++    - `action` (string, enum: `["on", "off", "off_hard", "reset_hard"]`): Power operation.
++
++### 11. HID Configuration Tools (Scope: `hid_config`)
++
++- **`pikvm_hid_set_params`**
++  - **Required Scope**: `hid_config`
++  - **Description**: Configure mouse, keyboard, and periodic mouse jiggler emulation parameters.
++  - **Parameters**:
++    - `mouse_output` (boolean, optional): Enable mouse output.
++    - `keyboard_output` (boolean, optional): Enable keyboard output.
++    - `jiggler` (boolean, optional): Enable periodic mouse jiggler.
++
++### 12. System Health Tools (Scope: `system`)
++
++- **`pikvm_system_info`**
++  - **Required Scope**: `system`
++  - **Description**: Read PiKVM host health, platform version, CPU temperature, and daemon status.
++  - **Parameters**:
++    - `fields` (array of strings, optional): Specific metric fields to retrieve.
++
++---
++
++## Special Hardware Invariants
++
++### 1. Pixel to Signed 16-Bit HID Coordinate Mapping
++PiKVM emulates a USB Absolute Pointer conforming to the USB HID specification. HID coordinates are 16-bit signed integers ranging from `-32768` to `+32767`.
++
++The daemon scales pixel coordinates `(x, y)` relative to screen dimensions `(width, height)`:
++
++```python
++def pixel_to_hid(x: int, y: int, width: int, height: int) -> tuple[int, int]:
++    # Linear interpolation from [0 .. width-1] to [-32768 .. 32767]
++    hid_x = int(round((x / (width - 1)) * 65535.0 - 32768.0))
++    hid_y = int(round((y / (height - 1)) * 65535.0 - 32768.0))
++    # Clamped bounds protection
++    clamped_x = max(-32768, min(32767, hid_x))
++    clamped_y = max(-32768, min(32767, hid_y))
++    return (clamped_x, clamped_y)
++```
++
++### 2. Touch Synthesis Cancellation Safety
++Touch gestures (`touch_tap`, `touch_long_press`, `touch_swipe`) verify that upstream PiKVM has `mouse.absolute = true`. Furthermore, the gesture execution sequence:
++1. Send mouse button down (`left`)
++2. Send interpolated coordinate moves
++3. Send mouse button up (`left`)
++
++is strictly wrapped in a `try ... finally` block. If the calling coroutine is cancelled via `asyncio.CancelledError` mid-swipe, the button release executes unconditionally to prevent sticky touches.
+diff --git a/docs/wiki/Home.md b/docs/wiki/Home.md
+new file mode 100644
+index 0000000..48f4322
+--- /dev/null
++++ b/docs/wiki/Home.md
+@@ -0,0 +1,44 @@
++# PiKVM Model Context Protocol (MCP) Server
++
++Welcome to the official technical documentation for `kvmd-mcp-thirdparty`, an unprivileged Model Context Protocol daemon and Web UI plugin engineered for PiKVM appliances.
++
++The daemon exposes standardized Model Context Protocol (MCP) JSON-RPC 2.0 endpoints over Streamable HTTP and Legacy Server-Sent Events (SSE), allowing AI agents (such as Claude Code, Cursor, Antigravity, or custom automation harnesses) to interact with physical host hardware under strict administrator control.
++
++![PiKVM MCP Admin Console](images/wiki-admin-overview.png)
++
++---
++
++## Core Capabilities
++
++- **Zero-Dependency Core Protocol**: Built with Python standard library and `aiohttp`, implementing Streamable HTTP (`/mcp`) and Legacy SSE (`/sse`) transports.
++- **Physical Dual Unix Socket Isolation**: Public agent traffic binds to unprivileged `mcp.sock`, while administrative configuration binds exclusively to `admin.sock` with kernel `SO_PEERCRED` caller UID enforcement.
++- **12 Fine-Grained Capability Scopes**: Administrator-selected permissions covering video streaming, screen OCR, mouse control, keyboard input, absolute touch emulation, ATX power, virtual media, GPIO, hardware switching, HID parameters, and system health.
++- **Dynamic Bidirectional OAuth 2.1 & One-Time Codes**: Zero-secret onboarding using RFC 8414 / RFC 9728 discovery, Dynamic Client Registration (RFC 7591), PKCE S256, and 8-character Crockford base32 approval codes.
++- **Static Bearer Token Fallback**: Support for legacy agent clients with explicit UI warnings, one-time reveal modals, and granular scope assignment.
++- **Instant Revocation Teardown**: Open event streams terminate within 1.0 second upon token revocation, followed by an immediate best-effort HID stuck-key reset failsafe.
++- **Upstream PiKVM Protection**: Native communication over `/run/kvmd/kvmd.sock` using `kvmd-selfauth` group membership and SSRF-hardened remote URL validation.
++
++---
++
++## Quick Reference Links
++
++| Resource | Default Path | Dedicated Port 8443 Path | Description |
++| :--- | :--- | :--- | :--- |
++| **Agent Guide** | `/extras/mcp/llms.txt` | `/llms.txt` | Machine-readable onboarding document for AI agents |
++| **Admin Console** | `/extras/mcp/admin/` | N/A (Admin socket only) | Web UI for granting scopes, generating codes, and monitoring clients |
++| **User Approval** | `/extras/mcp/approve` | `/approve` | Browser UI for user authorization of approval codes |
++| **Streamable HTTP** | `/extras/mcp/mcp` | `/mcp` | Primary MCP JSON-RPC 2.0 endpoint (POST/GET/DELETE) |
++| **Legacy SSE** | `/extras/mcp/sse` | `/sse` | Fallback MCP Server-Sent Events endpoint |
++| **OAuth Discovery** | `/extras/mcp/.well-known/oauth-authorization-server` | `/.well-known/oauth-authorization-server` | RFC 8414 metadata endpoint |
++| **Resource Discovery** | `/extras/mcp/.well-known/oauth-protected-resource` | `/.well-known/oauth-protected-resource` | RFC 9728 resource metadata endpoint |
++
++---
++
++## Wiki Table of Contents
++
++1. [Architecture & Security](Architecture-and-Security.md) - 4-layer acyclic design, physical socket isolation, systemd sandboxing, and defense-in-depth controls.
++2. [Installation & Packaging](Installation-and-Packaging.md) - Arch Linux ARM PKGBUILD, `pikvm-packages` integration, installation scripts, and port 8443 configuration.
++3. [Authentication: OAuth & Bearer](Authentication-OAuth-and-Bearer.md) - Walkthrough of Bidirectional OAuth 2.1 code exchange and static bearer token fallback.
++4. [Capability Scopes & MCP Tools](Capability-Scopes-and-MCP-Tools.md) - Exhaustive specification of all 12 capability scopes and 33 MCP tools.
++5. [Agent Quickstart & llms.txt](Agent-Quickstart-and-llms-txt.md) - Integration instructions for Claude Code, Cursor, Antigravity, and custom clients.
++6. [Troubleshooting & Audit Logs](Troubleshooting-and-Audit-Logs.md) - Diagnostic procedures, live WebSocket telemetry, and audit log analysis.
+diff --git a/docs/wiki/Installation-and-Packaging.md b/docs/wiki/Installation-and-Packaging.md
+new file mode 100644
+index 0000000..47d644d
+--- /dev/null
++++ b/docs/wiki/Installation-and-Packaging.md
+@@ -0,0 +1,135 @@
++# Installation and Packaging Guide
++
++This guide covers deployment procedures for `kvmd-mcp-thirdparty` on Arch Linux ARM appliances running PiKVM OS, as well as configuration for the dedicated HTTPS port 8443.
++
++---
++
++## Packaging Overview
++
++The project provides three installation mechanisms:
++1. **Arch Linux ARM Package (`PKGBUILD`)**: Native `pacman` binary package integrating with the PiKVM operating system and `pikvm-packages` build infrastructure.
++2. **Automated Shell Installer (`install.sh`)**: Unattended deployment script that builds and installs the wheel package into a persistent virtual environment.
++3. **Manual Development Deployment**: Standard Python `uv` virtual environment for testing and development.
++
++---
++
++## Method 1: Arch Linux ARM Binary Package (Recommended)
++
++Building and installing via `makepkg` produces a package managed by `pacman`.
++
++### Build Package
++On the PiKVM host or Arch Linux ARM build chroot:
++
++```bash
++# Switch filesystem to read-write mode
++rw
++
++# Navigate to package directory
++cd /path/to/kvmd-mcp-thirdparty
++
++# Build package without running as root
++makepkg -sri --noconfirm
++
++# Switch filesystem back to read-only mode
++ro
++```
++
++### Installation from Pre-Built Package
++If building via the centralized `pikvm-packages` pipeline:
++
++```bash
++rw
++pacman -U kvmd-mcp-thirdparty-*.pkg.tar.xz --noconfirm
++systemctl enable --now kvmd-mcp
++ro
++```
++
++---
++
++## Method 2: Standalone Shell Installer (`install.sh`)
++
++For appliances without a full package development chroot, `install.sh` automates the entire process:
++
++```bash
++rw
++chmod +x ./install.sh
++sudo ./install.sh
++ro
++```
++
++### What `install.sh` Does:
++1. Verifies root privileges and checks filesystem state.
++2. Creates the `kvmd-mcp` system user and adds required group memberships (`kvmd-nginx`, `kvmd-selfauth`, `kvmd-pst`).
++3. Creates persistent state directories in `/var/lib/kvmd-mcp/` and runtime directory `/run/kvmd-mcp/`.
++4. Installs the Python package wheel into `/usr/lib/kvmd-mcp/` or system site-packages.
++5. Installs the Nginx configuration snippet into `/etc/kvmd/nginx/conf.d/mcp.conf` or `/etc/kvmd/nginx.ctx-server.d/mcp.conf`.
++6. Installs static Web UI assets into `/usr/share/kvmd/extras/mcp/`.
++7. Reloads systemd and starts `kvmd-mcp.service`.
++
++### Uninstallation (`uninstall.sh`)
++To completely remove the daemon and restore original Nginx configurations:
++
++```bash
++rw
++chmod +x ./uninstall.sh
++sudo ./uninstall.sh
++ro
++```
++
++---
++
++## Dedicated Port 8443 Configuration (`kvmd-mcp-mkconf`)
++
++By default, the daemon is accessible under the subpath `/extras/mcp/` on port 443. To provide AI agents with a standard root-level endpoint (`https://<pikvm>:8443/mcp`), the package includes the configuration generator utility `kvmd-mcp-mkconf`.
++
++### Configuration Generator Usage
++
++```bash
++# Generate Nginx configuration for port 8443
++sudo kvmd-mcp-mkconf --output /run/kvmd-mcp/mcp-server.http.conf --port 8443
++
++# Reload Nginx to activate changes
++systemctl reload kvmd-nginx
++```
++
++### IPv6 Safety Invariant
++The `kvmd-mcp-mkconf` tool inspects `/proc/net/if_inet6` before emitting directives:
++- If IPv6 is active in the running Linux kernel, it emits:
++  ```nginx
++  listen 0.0.0.0:8443 ssl;
++  listen [::]:8443 ssl;
++  ```
++- If IPv6 is disabled or unsupported, it emits only the IPv4 directive:
++  ```nginx
++  listen 0.0.0.0:8443 ssl;
++  ```
++This prevents Nginx startup failure on appliances with IPv6 disabled via kernel command line parameters (`ipv6.disable=1`).
++
++---
++
++## SSL/TLS Certificate Integration with `kvmd-certmgr-thirdparty`
++
++When AI agents connect over HTTPS, TLS certificate trust is essential to prevent connection errors or insecure skip-verify flags:
++
++1. **Root CA Integration**: If your PiKVM uses self-signed or internal CA certificates, deploy the root CA using `kvmd-certmgr-thirdparty` or install it into your local client trust store.
++2. **Nginx Certificate Sharing**: Port 8443 shares the active HTTPS certificates configured in `/etc/kvmd/nginx/ssl.conf` (e.g. `/etc/kvmd/nginx/ssl/server.crt` and `/etc/kvmd/nginx/ssl/server.key`), ensuring identical cryptographic identities across both port 443 and port 8443.
++
++---
++
++## Service Verification & Status Inspection
++
++After installation, verify that the daemon and its Unix domain sockets are operational:
++
++```bash
++# Check systemd service status
++systemctl status kvmd-mcp
++
++# Verify active Unix domain sockets
++ls -l /run/kvmd-mcp/
++# Expected:
++# srw-rw---- 1 kvmd-mcp kvmd-nginx 0 Nov 19 14:00 admin.sock
++# srw-rw---- 1 kvmd-mcp kvmd-nginx 0 Nov 19 14:00 mcp.sock
++
++# Check daemon startup logs
++journalctl -u kvmd-mcp -n 50 --no-pager
++```
+diff --git a/docs/wiki/Sidebar.md b/docs/wiki/Sidebar.md
+new file mode 100644
+index 0000000..1011510
+--- /dev/null
++++ b/docs/wiki/Sidebar.md
+@@ -0,0 +1,19 @@
++### Documentation Navigation
++
++- [Home](Home.md)
++- [Architecture & Security](Architecture-and-Security.md)
++- [Installation & Packaging](Installation-and-Packaging.md)
++- [Authentication: OAuth & Bearer](Authentication-OAuth-and-Bearer.md)
++- [Capability Scopes & MCP Tools](Capability-Scopes-and-MCP-Tools.md)
++- [Agent Quickstart & llms.txt](Agent-Quickstart-and-llms-txt.md)
++- [Troubleshooting & Audit Logs](Troubleshooting-and-Audit-Logs.md)
++
++---
++
++### Quick Endpoints
++
++- **Agent Guide**: `/extras/mcp/llms.txt`
++- **Admin Console**: `/extras/mcp/admin/`
++- **User Approval**: `/extras/mcp/approve`
++- **MCP Endpoint**: `/extras/mcp/mcp`
++- **Dedicated Port**: `https://<pikvm>:8443/mcp`
+diff --git a/docs/wiki/Troubleshooting-and-Audit-Logs.md b/docs/wiki/Troubleshooting-and-Audit-Logs.md
+new file mode 100644
+index 0000000..a3a8d6e
+--- /dev/null
++++ b/docs/wiki/Troubleshooting-and-Audit-Logs.md
+@@ -0,0 +1,111 @@
++# Troubleshooting and Audit Logs
++
++This guide covers diagnostic procedures, real-time telemetry inspection, and audit log analysis for operators managing `kvmd-mcp-thirdparty`.
++
++![Active Clients and Failure Audit Log](images/wiki-live-clients-and-audit.png)
++
++---
++
++## Real-Time Administrative Telemetry
++
++The PiKVM MCP Admin Console (`https://<pikvm>/extras/mcp/admin/`) establishes a secure WebSocket connection over the admin socket (`/extras/mcp/admin/api/ws/status`) to receive live telemetry updates without polling:
++
++### Monitored Client Metrics
++- **Client Label**: Descriptive name of the connected agent.
++- **Token Type**: OAuth 2.1 (`pikvm_mcp_oat_...`) vs Static Bearer (`pikvm_mcp_bat_...`).
++- **Granted Scopes**: Active capability scopes assigned to the client.
++- **Last Seen**: ISO 8601 timestamp of the most recent tool execution or HTTP request.
++- **Call Count**: Total number of successfully dispatched MCP tool calls.
++- **Denied Count**: Total number of rejected tool calls due to scope denial.
++- **Action**: Red **Revoke** button for instant token termination and stream teardown.
++
++---
++
++## Ring-Buffered Audit Log (`AuditBus`)
++
++The daemon maintains an in-memory, ring-buffered audit log (`maxlen=200`) tracking security and operational events. Events are broadcast in real time to connected admin consoles.
++
++### Audit Event Categories
++
++| Category | Severity | Description |
++| :--- | :--- | :--- |
++| `AUTH_SUCCESS` | `INFO` | Successful Bearer token issuance or code exchange |
++| `AUTH_FAILURE` | `WARNING` | Missing, malformed, or invalid Bearer token presented |
++| `TOKEN_REVOKED` | `WARNING` | Client token revoked by administrator |
++| `SCOPE_DENIED` | `WARNING` | Agent attempted to call a tool outside its granted scopes |
++| `TOOL_CALL` | `INFO` | Successful dispatch of an MCP tool |
++| `KVMD_ERROR` | `ERROR` | Upstream PiKVM hardware socket communication error |
++| `SECURITY_BLOCK` | `ERROR` | SSRF attempt or forbidden URL blocked |
++| `HID_FAILSAFE_RESET` | `INFO` | Hardware stuck-key reset signal sent to upstream HID |
++
++### Filtering Logs in the Admin Console
++Operators can filter audit log entries using the filter dropdown:
++- **All Events**: Complete chronological audit stream.
++- **Auth Rejections**: Only `AUTH_FAILURE` and unauthorized attempts.
++- **Scope Denials**: Gaps where an agent requested tools not permitted by its token.
++- **KVMD Errors**: Upstream daemon communication or streamer hardware failures.
++
++---
++
++## Host Operating System Diagnostics
++
++When troubleshooting from the PiKVM Linux console or SSH session:
++
++### 1. Check Service Status
++
++```bash
++systemctl status kvmd-mcp
++```
++Verify the service is `active (running)` and inspect the process PID.
++
++### 2. View Service Journal Logs
++
++```bash
++# View last 100 log lines with full detail
++journalctl -u kvmd-mcp -n 100 --no-pager
++
++# Follow logs in real time
++journalctl -u kvmd-mcp -f
++```
++
++### 3. Check Unix Domain Sockets
++
++Verify both sockets are bound with permissions `srw-rw----` and group `kvmd-nginx`:
++
++```bash
++ls -la /run/kvmd-mcp/
++```
++Expected output:
++```
++srw-rw---- 1 kvmd-mcp kvmd-nginx 0 Nov 19 14:00 admin.sock
++srw-rw---- 1 kvmd-mcp kvmd-nginx 0 Nov 19 14:00 mcp.sock
++```
++
++### 4. Verify Upstream Hardware Socket
++Verify the native PiKVM hardware socket exists and is responsive:
++
++```bash
++ls -la /run/kvmd/kvmd.sock
++```
++
++Test socket connectivity as the `kvmd-mcp` user:
++```bash
++sudo -u kvmd-mcp curl -s --unix-socket /run/kvmd/kvmd.sock http://localhost/info
++```
++A valid JSON response confirming platform and streamer state indicates healthy upstream communication.
++
++---
++
++## Common Issues & Resolutions
++
++### 1. "Agent receives HTTP 403 Forbidden on /mcp"
++- **Cause**: The agent sent an `Origin` header that does not match the PiKVM host or loopback address (DNS rebinding defense).
++- **Resolution**: Ensure the client connects directly to the PiKVM hostname or IP, or configure the client not to emit cross-origin `Origin` headers for non-browser automation.
++
++### 2. "Tool call returns -32003 Scope Denied"
++- **Cause**: The agent attempted to use a tool (e.g. `pikvm_atx_power`) that requires a capability scope (`atx`) not checked when the token was generated.
++- **Resolution**: Check the "Power & Reset (ATX)" box in the Admin Console and generate a new approval code.
++
++### 3. "Port 8443 does not respond"
++- **Cause**: Nginx configuration snippet has not been generated or Nginx was not reloaded.
++- **Resolution**: Run `sudo kvmd-mcp-mkconf --output /run/kvmd-mcp/mcp-server.http.conf --port 8443` and `systemctl reload kvmd-nginx`.
+diff --git a/docs/wiki/_Sidebar.md b/docs/wiki/_Sidebar.md
+new file mode 100644
+index 0000000..1011510
+--- /dev/null
++++ b/docs/wiki/_Sidebar.md
+@@ -0,0 +1,19 @@
++### Documentation Navigation
++
++- [Home](Home.md)
++- [Architecture & Security](Architecture-and-Security.md)
++- [Installation & Packaging](Installation-and-Packaging.md)
++- [Authentication: OAuth & Bearer](Authentication-OAuth-and-Bearer.md)
++- [Capability Scopes & MCP Tools](Capability-Scopes-and-MCP-Tools.md)
++- [Agent Quickstart & llms.txt](Agent-Quickstart-and-llms-txt.md)
++- [Troubleshooting & Audit Logs](Troubleshooting-and-Audit-Logs.md)
++
++---
++
++### Quick Endpoints
++
++- **Agent Guide**: `/extras/mcp/llms.txt`
++- **Admin Console**: `/extras/mcp/admin/`
++- **User Approval**: `/extras/mcp/approve`
++- **MCP Endpoint**: `/extras/mcp/mcp`
++- **Dedicated Port**: `https://<pikvm>:8443/mcp`
+diff --git a/docs/wiki/images/wiki-admin-overview.png b/docs/wiki/images/wiki-admin-overview.png
+new file mode 100644
+index 0000000..905f8d8
+Binary files /dev/null and b/docs/wiki/images/wiki-admin-overview.png differ
+diff --git a/docs/wiki/images/wiki-approve-page.png b/docs/wiki/images/wiki-approve-page.png
+new file mode 100644
+index 0000000..3a7c259
+Binary files /dev/null and b/docs/wiki/images/wiki-approve-page.png differ
+diff --git a/docs/wiki/images/wiki-bearer-modal.png b/docs/wiki/images/wiki-bearer-modal.png
+new file mode 100644
+index 0000000..3798dc6
+Binary files /dev/null and b/docs/wiki/images/wiki-bearer-modal.png differ
+diff --git a/docs/wiki/images/wiki-live-clients-and-audit.png b/docs/wiki/images/wiki-live-clients-and-audit.png
+new file mode 100644
+index 0000000..5871cae
+Binary files /dev/null and b/docs/wiki/images/wiki-live-clients-and-audit.png differ
+diff --git a/docs/wiki/images/wiki-oauth-code.png b/docs/wiki/images/wiki-oauth-code.png
+new file mode 100644
+index 0000000..a0af7a8
+Binary files /dev/null and b/docs/wiki/images/wiki-oauth-code.png differ
+diff --git a/docs/wiki/images/wiki-scope-matrix.png b/docs/wiki/images/wiki-scope-matrix.png
+new file mode 100644
+index 0000000..905f8d8
+Binary files /dev/null and b/docs/wiki/images/wiki-scope-matrix.png differ
+diff --git a/scripts/generate_wiki_screenshots.py b/scripts/generate_wiki_screenshots.py
+new file mode 100644
+index 0000000..2fb2f5e
+--- /dev/null
++++ b/scripts/generate_wiki_screenshots.py
+@@ -0,0 +1,250 @@
++#!/usr/bin/env python3
++"""Generate crisp UI screenshots for the PiKVM MCP Project Wiki and QA proof packet."""
++
++from __future__ import annotations
++
++import asyncio
++import shutil
++import tempfile
++from pathlib import Path
++from typing import Any
++
++from aiohttp import web
++from playwright.async_api import async_playwright
++
++from kvmd_mcp.admin_routes import create_admin_app
++from kvmd_mcp.audit import AuditBus
++from kvmd_mcp.auth_store import AuthStore, FileStorageBackend
++from kvmd_mcp.config import ServerConfig
++from kvmd_mcp.kvmd_client import KvmdClient
++from kvmd_mcp.oauth_routes import register_oauth_routes
++
++
++class DummyKvmdClient(KvmdClient):
++    """Mock KvmdClient for UI capture."""
++
++    def __init__(self, config: ServerConfig, audit: AuditBus) -> None:
++        super().__init__(config=config, audit=audit)
++
++    async def get_streamer_ocr(self) -> dict[str, Any]:
++        return {"ok": True, "result": {"available": True}}
++
++    async def reset_hid_failsafe(self) -> bool:
++        return True
++
++
++async def main() -> None:
++    repo_root = Path(__file__).resolve().parent.parent
++    wiki_images_dir = repo_root / "docs" / "wiki" / "images"
++    qa_screenshots_dir = repo_root / "docs" / "qa" / "PIKVMMCP-9" / "screenshots"
++
++    wiki_images_dir.mkdir(parents=True, exist_ok=True)
++    qa_screenshots_dir.mkdir(parents=True, exist_ok=True)
++
++    with tempfile.TemporaryDirectory() as tmp_dir:
++        tmp_path = Path(tmp_dir)
++        storage = FileStorageBackend(tmp_path / "tokens.json")
++        audit = AuditBus(maxlen=200)
++        auth = AuthStore(storage=storage, audit=audit)
++        await auth.initialize()
++        config = ServerConfig()
++        kvmd = DummyKvmdClient(config=config, audit=audit)
++
++        admin_web_root = repo_root / "web" / "extras" / "mcp" / "admin"
++        oauth_web_root = repo_root / "web" / "extras" / "mcp"
++        share_stub_dir = repo_root / "tests" / "fixtures" / "pikvm_share_stub"
++
++        # 1. Admin App Setup
++        admin_app = create_admin_app(
++            auth=auth, kvmd=kvmd, audit=audit, config=config, web_root=admin_web_root
++        )
++
++        async def handle_bb_js(_request: web.Request) -> web.Response:
++            bb_content = (
++                "export function getUrlParam(name) { "
++                "return (new URLSearchParams(window.location.search)).get(name); }\n"
++                "export var browser = {};\n"
++            )
++            return web.Response(
++                text=bb_content, content_type="application/javascript; charset=utf-8"
++            )
++
++        async def handle_svg_stub(_request: web.Request) -> web.Response:
++            svg_content = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"></svg>'
++            return web.Response(text=svg_content, content_type="image/svg+xml")
++
++        admin_app.router.add_get("/share/js/bb.js", handle_bb_js)
++        admin_app.router.add_get("/share/svg/select-arrow-normal.svg", handle_svg_stub)
++        admin_app.router.add_static(
++            "/share/", path=str(share_stub_dir), name="share_static_admin"
++        )
++
++        admin_runner = web.AppRunner(admin_app)
++        await admin_runner.setup()
++        admin_site = web.TCPSite(admin_runner, host="127.0.0.1", port=0)
++        await admin_site.start()
++        assert admin_site._server is not None
++        admin_sockets = getattr(admin_site._server, "sockets", None)
++        assert admin_sockets and len(admin_sockets) > 0
++        admin_port: int = admin_sockets[0].getsockname()[1]
++        admin_url = f"http://127.0.0.1:{admin_port}/"
++
++        # 2. OAuth & Approve App Setup
++        oauth_app = web.Application()
++        register_oauth_routes(
++            oauth_app, auth=auth, audit=audit, config=config, web_root=oauth_web_root
++        )
++        oauth_app.router.add_get("/share/js/bb.js", handle_bb_js)
++        oauth_app.router.add_static(
++            "/share/", path=str(share_stub_dir), name="share_static_oauth"
++        )
++
++        oauth_runner = web.AppRunner(oauth_app)
++        await oauth_runner.setup()
++        oauth_site = web.TCPSite(oauth_runner, host="127.0.0.1", port=0)
++        await oauth_site.start()
++        assert oauth_site._server is not None
++        oauth_sockets = getattr(oauth_site._server, "sockets", None)
++        assert oauth_sockets and len(oauth_sockets) > 0
++        oauth_port: int = oauth_sockets[0].getsockname()[1]
++        oauth_base_url = f"http://127.0.0.1:{oauth_port}"
++
++        # Seed data for visual fidelity
++        _ = await auth.mint_bearer_token(
++            label="Anthropic Claude Code",
++            scopes=["vision", "ocr", "mouse", "keyboard", "atx"],
++            ttl_sec=86400,
++        )
++        token_hash1 = list(auth._tokens.keys())[0]
++        tok1 = auth._tokens[token_hash1]
++        tok1.last_seen_at = "2026-11-19T14:45:10"
++        tok1.call_count = 58
++        tok1.denied_count = 0
++
++        _ = await auth.mint_bearer_token(
++            label="Cursor IDE Assistant",
++            scopes=["vision", "system"],
++            ttl_sec=86400,
++        )
++        token_hash2 = list(auth._tokens.keys())[1]
++        tok2 = auth._tokens[token_hash2]
++        tok2.last_seen_at = "2026-11-19T14:46:00"
++        tok2.call_count = 14
++        tok2.denied_count = 1
++
++        audit.publish(
++            severity="info",
++            category="AUTH_SUCCESS",
++            message="Bearer token issued for Anthropic Claude Code",
++            client_label="Anthropic Claude Code",
++        )
++        audit.publish(
++            severity="info",
++            category="TOOL_CALL",
++            message="Tool 'pikvm_screenshot' executed by Anthropic Claude Code",
++            client_label="Anthropic Claude Code",
++            detail={"tool": "pikvm_screenshot", "duration_ms": 42.5},
++        )
++        audit.publish(
++            severity="warning",
++            category="SCOPE_DENIED",
++            message="Scope 'atx' denied for tool 'pikvm_atx_power'",
++            client_label="Cursor IDE Assistant",
++            detail={"denied_scope": "atx", "granted_scopes": ["vision", "system"]},
++        )
++
++        sample_code = auth.mint_approval_code(
++            scopes=["vision", "ocr", "mouse", "keyboard", "atx"],
++            ttl_sec=300,
++        )
++
++        async with async_playwright() as p:
++            browser = await p.chromium.launch(headless=True)
++            context = await browser.new_context()
++            page = await context.new_page()
++
++            # --- Admin Console Desktop (1920x1080) ---
++            await page.set_viewport_size({"width": 1920, "height": 1080})
++            await page.goto(admin_url, wait_until="networkidle")
++
++            # 1. wiki-admin-overview.png & responsive-desktop.png
++            admin_overview_path = wiki_images_dir / "wiki-admin-overview.png"
++            await page.screenshot(path=str(admin_overview_path))
++            await page.screenshot(path=str(qa_screenshots_dir / "responsive-desktop.png"))
++
++            # 2. wiki-scope-matrix.png
++            scopes_el = await page.query_selector("#section-scopes")
++            if scopes_el:
++                await scopes_el.screenshot(path=str(wiki_images_dir / "wiki-scope-matrix.png"))
++            else:
++                await page.screenshot(path=str(wiki_images_dir / "wiki-scope-matrix.png"))
++
++            # 3. wiki-oauth-code.png
++            await page.click("#btn-gen-code")
++            await page.wait_for_selector("#oauth-code-display:not(.hidden)", timeout=3000)
++            code_el = await page.query_selector("#section-oauth-generator")
++            if code_el:
++                await code_el.screenshot(path=str(wiki_images_dir / "wiki-oauth-code.png"))
++            else:
++                await page.screenshot(path=str(wiki_images_dir / "wiki-oauth-code.png"))
++
++            # 4. wiki-bearer-modal.png
++            await page.click("#btn-toggle-bearer")
++            await page.fill("#bearer-label", "Automation Worker (Headless)")
++            await page.click("#btn-gen-bearer")
++            await page.wait_for_selector("#modal-bearer:not(.hidden)", timeout=3000)
++            await page.screenshot(path=str(wiki_images_dir / "wiki-bearer-modal.png"))
++            await page.click("#btn-modal-close-bearer")
++
++            # 5. wiki-live-clients-and-audit.png
++            clients_sec = await page.query_selector("#section-clients")
++            if clients_sec:
++                await page.evaluate("el => el.scrollIntoView()", clients_sec)
++                await asyncio.sleep(0.3)
++            await page.screenshot(path=str(wiki_images_dir / "wiki-live-clients-and-audit.png"))
++
++            # --- Responsive Tablet (768x1024) ---
++            await page.set_viewport_size({"width": 768, "height": 1024})
++            await page.goto(admin_url, wait_until="networkidle")
++            await page.screenshot(path=str(qa_screenshots_dir / "responsive-tablet.png"))
++
++            # --- Responsive Mobile (375x667) ---
++            await page.set_viewport_size({"width": 375, "height": 667})
++            await page.goto(admin_url, wait_until="networkidle")
++            await page.screenshot(path=str(qa_screenshots_dir / "responsive-mobile.png"))
++
++            # --- Approve Page (1920x1080) ---
++            await page.set_viewport_size({"width": 1920, "height": 1080})
++            approve_url = (
++                f"{oauth_base_url}/approve?client_name=Claude%20Code"
++                f"&redirect_uri=http://127.0.0.1:8080/callback"
++            )
++            await page.goto(approve_url, wait_until="networkidle")
++            # Fill code for display
++            clean_code = sample_code.replace("-", "")
++            await page.fill("#approval-code", clean_code)
++            await page.screenshot(path=str(wiki_images_dir / "wiki-approve-page.png"))
++
++            await browser.close()
++
++        await admin_runner.cleanup()
++        await oauth_runner.cleanup()
++
++    # Copy all 6 wiki images to qa_screenshots_dir
++    for img_name in [
++        "wiki-admin-overview.png",
++        "wiki-scope-matrix.png",
++        "wiki-oauth-code.png",
++        "wiki-approve-page.png",
++        "wiki-bearer-modal.png",
++        "wiki-live-clients-and-audit.png",
++    ]:
++        src = wiki_images_dir / img_name
++        dst = qa_screenshots_dir / img_name
++        shutil.copyfile(src, dst)
++
++    print(f"Screenshots successfully generated into {wiki_images_dir} and {qa_screenshots_dir}")
++
++
++if __name__ == "__main__":
++    asyncio.run(main())
+diff --git a/tests/test_wiki_docs.py b/tests/test_wiki_docs.py
+new file mode 100644
+index 0000000..fae3354
+--- /dev/null
++++ b/tests/test_wiki_docs.py
+@@ -0,0 +1,198 @@
++"""Automated audit suite for Project Wiki documentation, media assets, and diagram syntax."""
++
++from __future__ import annotations
++
++import re
++from pathlib import Path
++
++from PIL import Image
++
++from kvmd_mcp.scopes import ALL_SCOPES
++from kvmd_mcp.tools import TOOL_REGISTRY
++
++REPO_ROOT = Path(__file__).resolve().parent.parent
++WIKI_DIR = REPO_ROOT / "docs" / "wiki"
++IMAGES_DIR = WIKI_DIR / "images"
++
++WIKI_PAGES = [
++    "Home.md",
++    "Sidebar.md",
++    "_Sidebar.md",
++    "Architecture-and-Security.md",
++    "Installation-and-Packaging.md",
++    "Authentication-OAuth-and-Bearer.md",
++    "Capability-Scopes-and-MCP-Tools.md",
++    "Agent-Quickstart-and-llms-txt.md",
++    "Troubleshooting-and-Audit-Logs.md",
++]
++
++EXPECTED_IMAGES = [
++    "wiki-admin-overview.png",
++    "wiki-scope-matrix.png",
++    "wiki-oauth-code.png",
++    "wiki-approve-page.png",
++    "wiki-bearer-modal.png",
++    "wiki-live-clients-and-audit.png",
++]
++
++BANNED_BUZZWORDS = [
++    "luxury",
++    "premium",
++    "blazingly fast",
++    "state-of-the-art",
++    "revolutionize",
++    "seamless",
++]
++
++
++def test_positive_wiki_files_and_images_exist() -> None:
++    """Verify all 8 mandatory wiki markdown files and 6 hero screenshots exist on disk."""
++    assert WIKI_DIR.is_dir(), f"Wiki directory not found: {WIKI_DIR}"
++    assert IMAGES_DIR.is_dir(), f"Images directory not found: {IMAGES_DIR}"
++
++    for page_name in WIKI_PAGES:
++        page_path = WIKI_DIR / page_name
++        assert page_path.is_file(), f"Missing wiki page: {page_name}"
++        assert page_path.stat().st_size > 100, f"Wiki page too small or empty: {page_name}"
++
++    for img_name in EXPECTED_IMAGES:
++        img_path = IMAGES_DIR / img_name
++        assert img_path.is_file(), f"Missing wiki image: {img_name}"
++        assert img_path.stat().st_size > 1024, f"Image file too small or empty: {img_name}"
++
++
++def test_positive_wiki_images_valid_png_and_dimensions() -> None:
++    """Verify all embedded wiki images are valid PNGs with standard desktop/hero resolutions."""
++    for img_name in EXPECTED_IMAGES:
++        img_path = IMAGES_DIR / img_name
++        with Image.open(img_path) as img:
++            assert img.format == "PNG", f"Image {img_name} format is {img.format}, expected PNG"
++            width, height = img.size
++            assert width >= 320, f"Image {img_name} width {width} is too small"
++            assert height >= 200, f"Image {img_name} height {height} is too small"
++
++
++def test_positive_wiki_links_and_images_resolve() -> None:
++    """Verify every relative markdown link and image embed in wiki pages resolves on disk."""
++    link_pattern = re.compile(r"!?\[([^\]]*)\]\(([^)]+)\)")
++
++    for md_file in WIKI_DIR.glob("*.md"):
++        content = md_file.read_text(encoding="utf-8")
++        matches = link_pattern.findall(content)
++        for alt_text, target in matches:
++            # Strip anchors if present
++            target_clean = target.split("#")[0].strip()
++            if not target_clean:
++                # Internal anchor link (#heading)
++                continue
++            if target_clean.startswith("http://") or target_clean.startswith("https://"):
++                # External URL
++                continue
++            if target_clean.startswith("mailto:"):
++                continue
++
++            target_path = (md_file.parent / target_clean).resolve()
++            assert target_path.exists(), (
++                f"Broken link in {md_file.name}: [{alt_text}]({target}) "
++                f"resolves to non-existent path: {target_path}"
++            )
++
++
++def test_positive_100_percent_scope_and_tool_coverage_parity() -> None:
++    """Verify 100% scope and tool parity in Capability-Scopes-and-MCP-Tools.md."""
++    tools_doc_path = WIKI_DIR / "Capability-Scopes-and-MCP-Tools.md"
++    assert tools_doc_path.is_file()
++    doc_content = tools_doc_path.read_text(encoding="utf-8")
++
++    # 1. Assert all 12 scopes documented
++    for scope_slug in ALL_SCOPES:
++        assert f"`{scope_slug}`" in doc_content, (
++            f"Scope '{scope_slug}' not documented in {tools_doc_path.name}"
++        )
++
++    # 2. Assert all 33 tools documented
++    for tool_name, tool_spec in TOOL_REGISTRY.items():
++        assert f"`{tool_name}`" in doc_content, (
++            f"Tool '{tool_name}' not documented in {tools_doc_path.name}"
++        )
++        assert tool_spec.required_scope in doc_content, (
++            f"Required scope '{tool_spec.required_scope}' for tool '{tool_name}' missing"
++        )
++
++
++def test_negative_style_zero_em_en_dashes_and_zero_buzzwords() -> None:
++    """Verify zero em-dashes, en-dashes, and marketing buzzwords in wiki and docs."""
++    files_to_audit: list[Path] = list(WIKI_DIR.glob("*.md"))
++    arch_doc = REPO_ROOT / "docs" / "ARCHITECTURE.md"
++    readme_doc = REPO_ROOT / "README.md"
++    if arch_doc.is_file():
++        files_to_audit.append(arch_doc)
++    if readme_doc.is_file():
++        files_to_audit.append(readme_doc)
++
++    for doc_path in files_to_audit:
++        text = doc_path.read_text(encoding="utf-8")
++
++        # Em-dash (\u2014) and En-dash (\u2013) check
++        assert "\u2014" not in text, f"Em-dash (\\u2014) found in {doc_path.name}"
++        assert "\u2013" not in text, f"En-dash (\\u2013) found in {doc_path.name}"
++
++        # Banned marketing buzzwords
++        lower_text = text.lower()
++        for buzzword in BANNED_BUZZWORDS:
++            assert buzzword not in lower_text, (
++                f"Banned marketing buzzword '{buzzword}' found in {doc_path.name}"
++            )
++
++
++def test_boundary_mermaid_diagram_syntax_and_quoting() -> None:
++    """Verify all fenced mermaid blocks across wiki docs use supported headers and safe quoting."""
++    mermaid_block_pattern = re.compile(r"```mermaid\n(.*?)\n```", re.DOTALL)
++    supported_headers = (
++        "flowchart TD",
++        "flowchart LR",
++        "flowchart TB",
++        "flowchart RL",
++        "graph TD",
++        "graph LR",
++        "sequenceDiagram",
++        "stateDiagram-v2",
++        "stateDiagram",
++        "classDiagram",
++        "erDiagram",
++    )
++
++    diagram_count = 0
++    for doc_path in WIKI_DIR.glob("*.md"):
++        content = doc_path.read_text(encoding="utf-8")
++        blocks = mermaid_block_pattern.findall(content)
++        for block in blocks:
++            diagram_count += 1
++            lines = [line.strip() for line in block.strip().splitlines() if line.strip()]
++            assert len(lines) > 0, f"Empty mermaid block in {doc_path.name}"
++
++            header = lines[0]
++            header_valid = any(header.startswith(supp) for supp in supported_headers)
++            assert header_valid, (
++                f"Unsupported mermaid diagram header '{header}' in {doc_path.name}"
++            )
++
++            # Node labels with special characters like parentheses should be quoted
++            # e.g. Node["Label (with parens)"]
++            if header.startswith("flowchart") or header.startswith("graph"):
++                for line in lines[1:]:
++                    if "[" in line and "]" in line:
++                        # Extract content inside [...]
++                        bracket_content = line[line.find("[") + 1 : line.rfind("]")]
++                        if "(" in bracket_content or ")" in bracket_content:
++                            assert (
++                                bracket_content.startswith('"')
++                                and bracket_content.endswith('"')
++                            ), (
++                                f"Mermaid node label in {doc_path.name} with parentheses "
++                                f"must be quoted in double quotes: {line}"
++                            )
++
++    assert diagram_count >= 3, (
++        f"Expected at least 3 Mermaid diagrams across wiki, found {diagram_count}"
++    )

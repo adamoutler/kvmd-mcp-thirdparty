@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import subprocess
 import zipfile
 from pathlib import Path
@@ -132,37 +133,38 @@ def test_boundary_pkgbuild_parity_with_pikvm_packages() -> None:
 async def test_coverage_booster_all_canonical_tool_handlers() -> None:
     """Call every tool handler in TOOL_REGISTRY with mock KvmdClient to guarantee >=85% coverage."""
     mock_kvmd = MagicMock(spec=KvmdClient)
-    # Configure async mock returns for all hardware methods
+    # Configure async mock returns for all hardware methods matching tools.py
     mock_kvmd.get_streamer_snapshot = AsyncMock(return_value=b"\xff\xd8\xff\xe0mockjpeg")
-    mock_kvmd.get_streamer_info = AsyncMock(return_value={"online": True, "fps": 30})
-    mock_kvmd.ocr_screen = AsyncMock(return_value={"text": "LOGIN PROMPT", "boxes": []})
-    mock_kvmd.mouse_move = AsyncMock(return_value={"x": 100, "y": 200})
-    mock_kvmd.mouse_click = AsyncMock(return_value={"button": "left"})
-    mock_kvmd.mouse_scroll = AsyncMock(return_value={"delta_y": -120})
-    mock_kvmd.mouse_drag = AsyncMock(return_value={"status": "ok"})
-    mock_kvmd.keyboard_type = AsyncMock(return_value={"typed": 5})
-    mock_kvmd.keyboard_send_key = AsyncMock(return_value={"key": "Enter"})
-    mock_kvmd.keyboard_shortcut = AsyncMock(return_value={"shortcut": "ctrl+alt+del"})
-    mock_kvmd.reset_hid = AsyncMock(return_value={"reset": True})
-    mock_kvmd.touch_tap = AsyncMock(return_value={"status": "tapped"})
-    mock_kvmd.touch_long_press = AsyncMock(return_value={"status": "pressed"})
-    mock_kvmd.touch_swipe = AsyncMock(return_value={"status": "swiped"})
-    mock_kvmd.get_atx_state = AsyncMock(return_value={"power": True})
+    mock_kvmd.get_streamer = AsyncMock(return_value={"online": True, "fps": 30})
+    mock_kvmd.send_mouse_move = AsyncMock(return_value={"status": "ok"})
+    mock_kvmd.send_mouse_relative = AsyncMock(return_value={"status": "ok"})
+    mock_kvmd.send_mouse_button = AsyncMock(return_value={"status": "ok"})
+    mock_kvmd.send_mouse_wheel = AsyncMock(return_value={"status": "ok"})
+    mock_kvmd.hid_print = AsyncMock(return_value={"status": "ok"})
+    mock_kvmd.send_key = AsyncMock(return_value={"status": "ok"})
+    mock_kvmd.send_shortcut = AsyncMock(return_value={"status": "ok"})
+    mock_kvmd.hid_reset = AsyncMock(return_value={"status": "ok"})
+    mock_kvmd.touch_tap = AsyncMock(return_value={"status": "ok"})
+    mock_kvmd.touch_long_press = AsyncMock(return_value={"status": "ok"})
+    mock_kvmd.touch_swipe = AsyncMock(return_value={"status": "ok"})
+    mock_kvmd.get_atx = AsyncMock(return_value={"power": True})
     mock_kvmd.atx_power = AsyncMock(return_value={"action": "on"})
     mock_kvmd.atx_click = AsyncMock(return_value={"button": "power"})
-    mock_kvmd.get_msd_state = AsyncMock(return_value={"connected": False})
-    mock_kvmd.msd_select = AsyncMock(return_value={"image": "test.iso"})
-    mock_kvmd.msd_connect = AsyncMock(return_value={"connected": True})
-    mock_kvmd.msd_upload_url = AsyncMock(return_value={"job_id": "123"})
-    mock_kvmd.msd_upload_base64 = AsyncMock(return_value={"size": 1024})
+    mock_kvmd.get_msd = AsyncMock(return_value={"connected": False})
+    mock_kvmd.msd_select_ro = AsyncMock(return_value={"image": "test.iso"})
+    mock_kvmd.msd_set_connected = AsyncMock(return_value={"connected": True})
+    mock_kvmd.msd_write_remote = AsyncMock(return_value={"job_id": "123"})
+    mock_kvmd.msd_write = AsyncMock(return_value={"size": 1024})
+    mock_kvmd.msd_set_params = AsyncMock(return_value={"ok": True})
     mock_kvmd.msd_remove = AsyncMock(return_value={"removed": True})
     mock_kvmd.msd_reset = AsyncMock(return_value={"reset": True})
-    mock_kvmd.get_gpio_state = AsyncMock(return_value={"pins": {}})
-    mock_kvmd.set_gpio_channel = AsyncMock(return_value={"channel": "pin1", "value": True})
-    mock_kvmd.pulse_gpio_channel = AsyncMock(return_value={"channel": "pin1", "pulse_sec": 0.5})
-    mock_kvmd.get_switch_state = AsyncMock(return_value={"port": 1})
-    mock_kvmd.switch_select_port = AsyncMock(return_value={"port": 2})
+    mock_kvmd.get_gpio = AsyncMock(return_value={"pins": {}})
+    mock_kvmd.gpio_switch = AsyncMock(return_value={"channel": "pin1", "value": True})
+    mock_kvmd.gpio_pulse = AsyncMock(return_value={"channel": "pin1", "pulse_sec": 0.5})
+    mock_kvmd.get_switch = AsyncMock(return_value={"port": 1})
+    mock_kvmd.switch_set_active = AsyncMock(return_value={"port": 2})
     mock_kvmd.switch_atx_power = AsyncMock(return_value={"status": "ok"})
+    mock_kvmd.switch_atx_click = AsyncMock(return_value={"status": "ok"})
     mock_kvmd.hid_set_params = AsyncMock(return_value={"jiggler": False})
     mock_kvmd.get_info = AsyncMock(return_value={"version": "1.0"})
 
@@ -378,10 +380,12 @@ async def test_coverage_booster_server_internal_helpers(tmp_path: Path) -> None:
     ns.dedicated_port = None
     ns.web_root = None
 
+    evt = asyncio.Event()
+    evt.set()
     with (
         patch.object(DualSocketServer, "start", new_callable=AsyncMock) as m_start,
         patch.object(DualSocketServer, "stop", new_callable=AsyncMock) as m_stop,
-        patch("asyncio.Event.wait", new_callable=AsyncMock),
+        patch("asyncio.Event", return_value=evt),
     ):
         await _run_async(ns)
         m_start.assert_awaited_once()
@@ -389,7 +393,7 @@ async def test_coverage_booster_server_internal_helpers(tmp_path: Path) -> None:
 
     # 5. Test main() CLI wrapper with mock run
     with (
-        patch("kvmd_mcp.server._run_async", return_value=None),
+        patch("kvmd_mcp.server._run_async", new=MagicMock(return_value=None)),
         patch("kvmd_mcp.server.asyncio.run") as m_sync_run,
     ):
         main(["--debug"])
@@ -411,7 +415,7 @@ async def test_coverage_booster_admin_request_approval_flow(tmp_path: Path) -> N
     auth = AuthStore(storage=storage, audit=audit)
     await auth.initialize()
     config = ServerConfig()
-    kvmd = AsyncMock()
+    kvmd = KvmdClient(config=config, audit=audit)
 
     app = create_admin_app(auth, kvmd, audit, config)
     server = TestServer(app)

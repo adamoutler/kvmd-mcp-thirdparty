@@ -45,7 +45,7 @@ Add the PiKVM server to your Claude Desktop configuration file (`~/.config/Claud
     "pikvm": {
       "url": "https://pikvm.local/extras/mcp/mcp",
       "headers": {
-        "Authorization": "Bearer pikvm_mcp_bat_your_static_token_here"
+        "Authorization": "Bearer pikvm_mcp_pat_your_static_token_here"
       }
     }
   }

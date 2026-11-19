@@ -13,7 +13,7 @@ The daemon exposes standardized Model Context Protocol (MCP) JSON-RPC 2.0 endpoi
 - **Zero-Dependency Core Protocol**: Built with Python standard library and `aiohttp`, implementing Streamable HTTP (`/mcp`) and Legacy SSE (`/sse`) transports.
 - **Physical Dual Unix Socket Isolation**: Public agent traffic binds to unprivileged `mcp.sock`, while administrative configuration binds exclusively to `admin.sock` with kernel `SO_PEERCRED` caller UID enforcement.
 - **12 Fine-Grained Capability Scopes**: Administrator-selected permissions covering video streaming, screen OCR, mouse control, keyboard input, absolute touch emulation, ATX power, virtual media, GPIO, hardware switching, HID parameters, and system health.
-- **Dynamic Bidirectional OAuth 2.1 & One-Time Codes**: Zero-secret onboarding using RFC 8414 / RFC 9728 discovery, Dynamic Client Registration (RFC 7591), PKCE S256, and 8-character Crockford base32 approval codes.
+- **Dynamic Bidirectional OAuth 2.1 & One-Time Codes**: Zero-secret onboarding using RFC 8414 / RFC 9728 discovery, Dynamic Client Registration (RFC 7591), PKCE S256, and 12-character Crockford base32 approval codes formatted as XXXX-XXXX-XXXX.
 - **Static Bearer Token Fallback**: Support for legacy agent clients with explicit UI warnings, one-time reveal modals, and granular scope assignment.
 - **Instant Revocation Teardown**: Open event streams terminate within 1.0 second upon token revocation, followed by an immediate best-effort HID stuck-key reset failsafe.
 - **Upstream PiKVM Protection**: Native communication over `/run/kvmd/kvmd.sock` using `kvmd-selfauth` group membership and SSRF-hardened remote URL validation.

@@ -8,11 +8,11 @@ This guide covers diagnostic procedures, real-time telemetry inspection, and aud
 
 ## Real-Time Administrative Telemetry
 
-The PiKVM MCP Admin Console (`https://<pikvm>/extras/mcp/admin/`) establishes a secure WebSocket connection over the admin socket (`/extras/mcp/admin/api/ws/status`) to receive live telemetry updates without polling:
+The PiKVM MCP Admin Console (`https://<pikvm>/extras/mcp/admin/`) establishes a secure WebSocket connection over the admin socket (`/extras/mcp/admin/api/ws`) to receive live telemetry updates without polling:
 
 ### Monitored Client Metrics
 - **Client Label**: Descriptive name of the connected agent.
-- **Token Type**: OAuth 2.1 (`pikvm_mcp_oat_...`) vs Static Bearer (`pikvm_mcp_bat_...`).
+- **Token Type**: OAuth 2.1 (`pikvm_mcp_oat_...`) vs Static Bearer (`pikvm_mcp_pat_...`).
 - **Granted Scopes**: Active capability scopes assigned to the client.
 - **Last Seen**: ISO 8601 timestamp of the most recent tool execution or HTTP request.
 - **Call Count**: Total number of successfully dispatched MCP tool calls.

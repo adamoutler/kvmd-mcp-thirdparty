@@ -108,7 +108,7 @@ flowchart LR
 PiKVM hardware appliances run on Arch Linux ARM with a read-only root filesystem (`/`) to prevent SD card corruption during sudden power loss.
 
 - **Token Persistence**: Stored in `/var/lib/kvmd-mcp/tokens.json`, mapped through systemd `StateDirectory=kvmd-mcp` or the persistent partition managed by `kvmd-pst`.
-- **Zero Cleartext Tokens**: Access tokens are generated with 256 bits of cryptographically secure entropy (`secrets.token_urlsafe(32)`) prefixed with `pikvm_mcp_oat_` (OAuth) or `pikvm_mcp_bat_` (Static Bearer). The daemon computes the SHA-256 digest of the token upon issuance and stores only the hex digest. Raw tokens never touch disk storage.
+- **Zero Cleartext Tokens**: Access tokens are generated with 256 bits of cryptographically secure entropy (`secrets.token_urlsafe(32)`) prefixed with `pikvm_mcp_oat_` (OAuth) or `pikvm_mcp_pat_` (Static Bearer). The daemon computes the SHA-256 digest of the token upon issuance and stores only the hex digest. Raw tokens never touch disk storage.
 - **Ephemeral Codes**: One-Time Approval Codes are stored purely in mutable memory with a strict 300-second time-to-live (TTL) and are destroyed immediately upon exchange or expiration.
 
 ---

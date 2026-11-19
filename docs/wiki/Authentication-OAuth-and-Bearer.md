@@ -28,7 +28,7 @@ sequenceDiagram
     Admin->>AdminUI: Select Capability Scopes
     Admin->>AdminUI: Click "Generate Approval Code"
     AdminUI->>McpServer: POST /admin/api/approval-code
-    McpServer-->>AdminUI: 8-char code (e.g. 7X89-H4KP)
+    McpServer-->>AdminUI: 12-char code (e.g. 9S5P-KTBB-G7SG)
     AdminUI-->>Admin: Display One-Time Code (300s TTL)
 
     alt Path A: Browser Authorization
@@ -49,7 +49,7 @@ sequenceDiagram
 1. Open the PiKVM MCP Admin Console at `https://<pikvm>/extras/mcp/admin/`.
 2. Select the specific capability scopes required by the agent (e.g. `vision`, `mouse`, `keyboard`, `atx`).
 3. Click **Generate Approval Code**.
-4. The system produces an 8-character Crockford base32 code with a 300-second expiration:
+4. The system produces a 12-character Crockford base32 code formatted as XXXX-XXXX-XXXX (e.g. 9S5P-KTBB-G7SG) with a 300-second expiration:
 
 ![One-Time Approval Code](images/wiki-oauth-code.png)
 
@@ -58,7 +58,7 @@ sequenceDiagram
 #### Path A: Browser Authorization Flow
 If the agent opened a local callback server (e.g. `http://127.0.0.1:8080/callback`) or redirected the operator:
 1. Navigate to `https://<pikvm>/extras/mcp/approve`.
-2. Enter or paste the 8-character code.
+2. Enter or paste the 12-character code.
 3. Review the requested client name and granted scopes.
 4. Click **Authorize Agent Access**. The browser redirects back to the agent with the authorization code.
 
@@ -66,14 +66,14 @@ If the agent opened a local callback server (e.g. `http://127.0.0.1:8080/callbac
 
 #### Path B: Headless Chat Exchange Flow
 If the agent is running in a headless CLI environment (e.g. Claude Code over SSH or Cursor terminal):
-1. Provide the 8-character code directly to the agent in the chat prompt.
+1. Provide the 12-character code directly to the agent in the chat prompt.
 2. The agent executes a single POST request to `/oauth/token`:
    ```bash
    curl -X POST https://<pikvm>/extras/mcp/oauth/token \
      -H "Content-Type: application/json" \
      -d '{
        "grant_type": "urn:pikvm:params:oauth:grant-type:approval_code",
-       "code": "7X89-H4KP",
+       "code": "9S5P-KTBB-G7SG",
        "client_name": "Claude Code Terminal"
      }'
    ```
@@ -119,7 +119,7 @@ Configure the token in your client configuration file (e.g. `claude_desktop_conf
     "pikvm": {
       "url": "https://pikvm.local/extras/mcp/mcp",
       "headers": {
-        "Authorization": "Bearer pikvm_mcp_bat_7g8h9i0j..."
+        "Authorization": "Bearer pikvm_mcp_pat_7g8h9i0j..."
       }
     }
   }

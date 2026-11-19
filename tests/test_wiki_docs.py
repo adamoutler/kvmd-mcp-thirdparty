@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from pathlib import Path
 
@@ -62,9 +63,17 @@ def test_positive_wiki_files_and_images_exist() -> None:
 
 
 def test_positive_wiki_images_valid_png_and_dimensions() -> None:
-    """Verify all embedded wiki images are valid PNGs with standard desktop/hero resolutions."""
+    """Verify all embedded wiki images are valid PNGs with distinct SHA-256 hashes."""
+    seen_hashes: dict[str, str] = {}
     for img_name in EXPECTED_IMAGES:
         img_path = IMAGES_DIR / img_name
+        data = img_path.read_bytes()
+        img_hash = hashlib.sha256(data).hexdigest()
+        assert img_hash not in seen_hashes, (
+            f"Duplicate screenshot detected: {img_name} has same SHA-256 as {seen_hashes[img_hash]}"
+        )
+        seen_hashes[img_hash] = img_name
+
         with Image.open(img_path) as img:
             assert img.format == "PNG", f"Image {img_name} format is {img.format}, expected PNG"
             width, height = img.size

@@ -141,14 +141,14 @@ async def main() -> None:
         audit.publish(
             severity="info",
             category="TOOL_CALL",
-            message="Tool 'pikvm_screenshot' executed by Anthropic Claude Code",
+            message="Tool pikvm_screenshot executed by Anthropic Claude Code",
             client_label="Anthropic Claude Code",
             detail={"tool": "pikvm_screenshot", "duration_ms": 42.5},
         )
         audit.publish(
             severity="warning",
             category="SCOPE_DENIED",
-            message="Scope 'atx' denied for tool 'pikvm_atx_power'",
+            message="Scope atx denied for tool pikvm_atx_power",
             client_label="Cursor IDE Assistant",
             detail={"denied_scope": "atx", "granted_scopes": ["vision", "system"]},
         )
@@ -173,7 +173,7 @@ async def main() -> None:
             await page.screenshot(path=str(qa_screenshots_dir / "responsive-desktop.png"))
 
             # 2. wiki-scope-matrix.png
-            scopes_el = await page.query_selector("#section-scopes")
+            scopes_el = await page.query_selector("#section-matrix")
             if scopes_el:
                 await scopes_el.screenshot(path=str(wiki_images_dir / "wiki-scope-matrix.png"))
             else:
@@ -182,7 +182,7 @@ async def main() -> None:
             # 3. wiki-oauth-code.png
             await page.click("#btn-gen-code")
             await page.wait_for_selector("#oauth-code-display:not(.hidden)", timeout=3000)
-            code_el = await page.query_selector("#section-oauth-generator")
+            code_el = await page.query_selector("#section-oauth")
             if code_el:
                 await code_el.screenshot(path=str(wiki_images_dir / "wiki-oauth-code.png"))
             else:

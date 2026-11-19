@@ -1,0 +1,98 @@
+============================= test session starts ==============================
+platform linux -- Python 3.13.0, pytest-9.2.0, pluggy-1.7.0 -- /home/adamoutler/MeatloafBot/active-projects/kvmd-mcp-thirdparty/.venv/bin/python
+cachedir: .pytest_cache
+rootdir: /home/adamoutler/MeatloafBot/active-projects/kvmd-mcp-thirdparty
+configfile: pyproject.toml
+testpaths: tests
+plugins: cov-7.1.0, asyncio-1.5.0, aiohttp-1.1.1
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collecting ... collected 63 items
+
+tests/test_admin_routes_and_ui.py::test_positive_code_and_bearer_and_revoke_hid PASSED [  1%]
+tests/test_admin_routes_and_ui.py::test_negative_security_peercred_csrf_and_xss PASSED [  3%]
+tests/test_admin_routes_and_ui.py::test_visual_playwright_admin_console PASSED [  4%]
+tests/test_auth_store.py::test_positive_pkce_headless_and_persistence PASSED [  6%]
+tests/test_auth_store.py::test_positive_pst_storage_backend PASSED       [  7%]
+tests/test_auth_store.py::test_negative_security_invariants PASSED       [  9%]
+tests/test_auth_store.py::test_boundary_expiry_recent_hid_and_lru PASSED [ 11%]
+tests/test_ci_and_package_pipeline.py::test_positive_ci_workflow_schema_and_jobs PASSED [ 12%]
+tests/test_ci_and_package_pipeline.py::test_positive_run_build_and_verify_package_script PASSED [ 14%]
+tests/test_ci_and_package_pipeline.py::test_negative_security_no_test_leakage_in_packages PASSED [ 15%]
+tests/test_ci_and_package_pipeline.py::test_boundary_pkgbuild_parity_with_pikvm_packages PASSED [ 17%]
+tests/test_ci_and_package_pipeline.py::test_coverage_booster_all_canonical_tool_handlers PASSED [ 19%]
+tests/test_ci_and_package_pipeline.py::test_coverage_booster_server_and_mkconf_cli_args PASSED [ 20%]
+tests/test_ci_and_package_pipeline.py::test_coverage_booster_kvmd_client_methods PASSED [ 22%]
+tests/test_ci_and_package_pipeline.py::test_coverage_booster_auth_store_methods PASSED [ 23%]
+tests/test_ci_and_package_pipeline.py::test_coverage_booster_server_internal_helpers PASSED [ 25%]
+tests/test_ci_and_package_pipeline.py::test_coverage_booster_admin_request_approval_flow PASSED [ 26%]
+tests/test_e2e_flows.py::test_positive_e2e_journey_oauth_redirect_and_scope_filtering_and_revoke PASSED [ 28%]
+tests/test_e2e_flows.py::test_positive_e2e_journey_headless_code_and_device_flow_and_tools PASSED [ 30%]
+tests/test_e2e_flows.py::test_positive_e2e_journey_static_bearer_and_persistence PASSED [ 31%]
+tests/test_foundation.py::test_positive_canonical_scopes_and_expansion PASSED [ 33%]
+tests/test_foundation.py::test_positive_architecture_and_gemini_docs PASSED [ 34%]
+tests/test_foundation.py::test_negative_invalid_scopes PASSED            [ 36%]
+tests/test_foundation.py::test_negative_log_injection_and_token_redaction PASSED [ 38%]
+tests/test_foundation.py::test_semantic_formatter PASSED                 [ 39%]
+tests/test_foundation.py::test_boundary_audit_bus_ring_buffer PASSED     [ 41%]
+tests/test_foundation.py::test_boundary_slow_subscriber_non_blocking PASSED [ 42%]
+tests/test_foundation.py::test_server_config_and_errors PASSED           [ 44%]
+tests/test_foundation.py::test_pikvm_share_fixture_stubs PASSED          [ 46%]
+tests/test_kvmd_client.py::test_positive_pixel_to_hid_coordinate_math PASSED [ 47%]
+tests/test_kvmd_client.py::test_positive_exact_non_api_routes PASSED     [ 49%]
+tests/test_kvmd_client.py::test_positive_touch_swipe_interpolation PASSED [ 50%]
+tests/test_kvmd_client.py::test_positive_touch_tap_and_long_press PASSED [ 52%]
+tests/test_kvmd_client.py::test_negative_ssrf_blocking_suite PASSED      [ 53%]
+tests/test_kvmd_client.py::test_negative_relative_mouse_touch_reject PASSED [ 55%]
+tests/test_kvmd_client.py::test_negative_msd_ro_guard_unconditionally_sends_rw_zero PASSED [ 57%]
+tests/test_kvmd_client.py::test_negative_validations_and_coordinate_bounds PASSED [ 58%]
+tests/test_kvmd_client.py::test_negative_client_param_validations PASSED [ 60%]
+tests/test_kvmd_client.py::test_boundary_touch_swipe_cancelled_error_button_up_guarantee PASSED [ 61%]
+tests/test_kvmd_client.py::test_boundary_upstream_409_msd_connected_error_mapping PASSED [ 63%]
+tests/test_kvmd_client.py::test_boundary_reset_hid_failsafe_unreachable_and_successful PASSED [ 65%]
+tests/test_kvmd_client.py::test_boundary_msd_write_remote_ndjson_and_allow_private PASSED [ 66%]
+tests/test_mcp_protocol.py::test_positive_mcp_streamable_http_lifecycle PASSED [ 68%]
+tests/test_mcp_protocol.py::test_positive_legacy_sse_protocol PASSED     [ 69%]
+tests/test_mcp_protocol.py::test_negative_granular_scope_isolation PASSED [ 71%]
+tests/test_mcp_protocol.py::test_negative_basic_auth_rejection PASSED    [ 73%]
+tests/test_mcp_protocol.py::test_negative_dns_rebinding_origin_blocked PASSED [ 74%]
+tests/test_mcp_protocol.py::test_boundary_live_stream_revocation_teardown PASSED [ 76%]
+tests/test_mcp_protocol.py::test_capture_wire_samples PASSED             [ 77%]
+tests/test_oauth_and_approve_ui.py::test_positive_discovery_subpath_and_root PASSED [ 79%]
+tests/test_oauth_and_approve_ui.py::test_positive_pkce_browser_flow_and_headless_token PASSED [ 80%]
+tests/test_oauth_and_approve_ui.py::test_negative_security_validations PASSED [ 82%]
+tests/test_oauth_and_approve_ui.py::test_visual_playwright_responsive_and_xss_proof PASSED [ 84%]
+tests/test_server_and_packaging.py::test_positive_dual_socket_boot_and_content_negotiation PASSED [ 85%]
+tests/test_server_and_packaging.py::test_negative_security_socket_isolation_and_nginx_rules PASSED [ 87%]
+tests/test_server_and_packaging.py::test_boundary_wheel_contents_and_shell_syntax PASSED [ 88%]
+tests/test_ui_e2e_playwright.py::test_ui_e2e_playwright_multi_actor_journey PASSED [ 90%]
+tests/test_wiki_docs.py::test_positive_wiki_files_and_images_exist PASSED [ 92%]
+tests/test_wiki_docs.py::test_positive_wiki_images_valid_png_and_dimensions PASSED [ 93%]
+tests/test_wiki_docs.py::test_positive_wiki_links_and_images_resolve PASSED [ 95%]
+tests/test_wiki_docs.py::test_positive_100_percent_scope_and_tool_coverage_parity PASSED [ 96%]
+tests/test_wiki_docs.py::test_negative_style_zero_em_en_dashes_and_zero_buzzwords PASSED [ 98%]
+tests/test_wiki_docs.py::test_boundary_mermaid_diagram_syntax_and_quoting PASSED [100%]
+
+================================ tests coverage ================================
+_______________ coverage: platform linux, python 3.13.0-final-0 ________________
+
+Name                       Stmts   Miss  Cover   Missing
+--------------------------------------------------------
+kvmd_mcp/__init__.py           8      0   100%
+kvmd_mcp/admin_routes.py     271     46    83%   61, 68-70, 168-169, 238-239, 246-247, 253, 284-285, 291, 298, 306-307, 313, 352-353, 361, 370-375, 384, 434-435, 466-467, 472, 528, 539-540, 546-553, 558, 569, 586, 599, 612
+kvmd_mcp/audit.py             73      6    92%   45, 91-92, 95-96, 121
+kvmd_mcp/auth_store.py       551     54    90%   55, 89, 92-93, 106-109, 133-134, 167-169, 193, 204, 307, 434-435, 441-446, 471, 511, 515-521, 598, 653, 766-767, 782, 785, 802, 821, 824, 835-841, 860, 867, 870, 892, 908, 941, 945, 1020, 1025, 1039, 1076, 1079, 1094, 1118, 1125
+kvmd_mcp/config.py            24      2    92%   14-15
+kvmd_mcp/errors.py            36      0   100%
+kvmd_mcp/kvmd_client.py      445     82    82%   60-75, 104-112, 139, 143-159, 162-170, 185, 216-217, 225, 237, 293, 296-297, 299, 311-312, 320-321, 332, 359, 393, 395, 403, 405, 407, 409, 427-428, 439, 441, 465, 469, 471, 493, 575-578, 600-603, 638-641, 692, 746, 776, 778, 808
+kvmd_mcp/llms_txt.py          11      0   100%
+kvmd_mcp/logging.py           42      0   100%
+kvmd_mcp/mcp_protocol.py     257     39    85%   71-72, 76-79, 101, 107, 109, 111-112, 194-205, 229, 235, 275, 278, 333, 337, 368, 385-386, 399, 413-417, 426, 430-431, 439, 444, 459, 515, 532-533, 537-538
+kvmd_mcp/mkconf.py            48      7    85%   14, 22-23, 124-127, 142
+kvmd_mcp/oauth_routes.py     228     63    72%   41-44, 133-134, 142, 152-153, 187, 199, 216-217, 240, 270-271, 299, 313-324, 334-358, 379-380, 399-400, 436-448, 474-513, 524-526, 539, 550
+kvmd_mcp/scopes.py            34      1    97%   125
+kvmd_mcp/server.py           173     24    86%   74, 78-80, 120-121, 133-134, 140, 189, 191, 226-229, 231-234, 308-309, 323-324, 328
+kvmd_mcp/tools.py            209     16    92%   51, 58, 109-115, 172, 280-281, 284, 345-347
+--------------------------------------------------------
+TOTAL                       2410    340    86%
+Required test coverage of 85% reached. Total coverage: 85.89%
+============================= 63 passed in 14.62s ==============================

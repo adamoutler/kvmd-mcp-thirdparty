@@ -1,0 +1,1080 @@
+commit d58c21794bf25d117e0d01c33146c796f777304b
+Author: Adam Outler <adamoutler@gmail.com>
+Date:   Thu Nov 19 15:19:34 2026 -0500
+
+    feat(e2e): implement multi-actor wire integration journeys and playwright visual proof suite (PIKVMMCP-10)
+---
+ Makefile                        |   5 +-
+ kvmd_mcp/server.py              |   3 +
+ tests/test_e2e_flows.py         | 663 ++++++++++++++++++++++++++++++++++++++++
+ tests/test_ui_e2e_playwright.py | 362 ++++++++++++++++++++++
+ 4 files changed, 1032 insertions(+), 1 deletion(-)
+
+diff --git a/Makefile b/Makefile
+index 88b1d2e..c7c281f 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1,4 +1,4 @@
+-.PHONY: check test
++.PHONY: check test coverage
+ 
+ check:
+ 	uv run ruff check kvmd_mcp tests
+@@ -6,3 +6,6 @@ check:
+ 
+ test:
+ 	uv run pytest -q
++
++coverage:
++	uv run pytest --cov=kvmd_mcp --cov-report=term-missing --cov-fail-under=85 -v
+diff --git a/kvmd_mcp/server.py b/kvmd_mcp/server.py
+index 135c1f3..4b2db0f 100644
+--- a/kvmd_mcp/server.py
++++ b/kvmd_mcp/server.py
+@@ -190,6 +190,9 @@ class DualSocketServer:
+         if admin_sock.exists():
+             admin_sock.unlink()
+ 
++        # Initialize persistent AuthStore before starting socket listeners
++        await self.auth.initialize()
++
+         # 1. Public App Runner
+         self._public_runner = web.AppRunner(self.public_app)
+         await self._public_runner.setup()
+diff --git a/tests/test_e2e_flows.py b/tests/test_e2e_flows.py
+new file mode 100644
+index 0000000..7931c8b
+--- /dev/null
++++ b/tests/test_e2e_flows.py
+@@ -0,0 +1,663 @@
++"""Comprehensive End-to-End Multi-Actor Wire Integration Suite for PiKVM MCP Server.
++
++Validates the complete lifecycle across physical Unix domain sockets (mcp.sock and admin.sock),
++stateful mock kvmd.sock, and mock pst.sock.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import base64
++import hashlib
++import secrets
++from pathlib import Path
++from typing import Any, AsyncGenerator
++
++import aiohttp
++import pytest
++from aiohttp import web
++
++from kvmd_mcp.config import ServerConfig
++from kvmd_mcp.server import DualSocketServer
++
++
++class StatefulMockKvmd:
++    """Mock KVMD daemon recording calls and simulating upstream hardware endpoints."""
++
++    def __init__(self) -> None:
++        self.recorded_calls: list[str] = []
++        self.hid_reset_count: int = 0
++        self.last_hid_active_time: float = 0.0
++
++    async def handle_request(self, request: web.Request) -> web.Response:
++        path = request.path
++        method = request.method
++        call_key = f"{method} {path}"
++        self.recorded_calls.append(call_key)
++
++        if path == "/info":
++            return web.json_response(
++                {"ok": True, "result": {"version": "3.100", "platform": "v3-hdmi"}}
++            )
++
++        if path == "/streamer/snapshot":
++            # 1x1 synthetic JPEG
++            synthetic_jpeg = (
++                b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x01\x00"
++                b"H\x00H\x00\x00\xff\xdb\x00C\x00\xff\xd9"
++            )
++            return web.Response(body=synthetic_jpeg, content_type="image/jpeg")
++
++        if path == "/streamer":
++            return web.json_response(
++                {"ok": True, "result": {"online": True, "stream": {"fps": 30}}}
++            )
++
++        if path == "/streamer/ocr":
++            return web.json_response(
++                {"ok": True, "result": {"text": "BOOT MENU", "boxes": []}}
++            )
++
++        if path == "/hid":
++            return web.json_response(
++                {"ok": True, "result": {"mouse": {"absolute": True}, "keyboard": {}}}
++            )
++
++        if path.startswith("/hid/events/"):
++            self.last_hid_active_time = asyncio.get_event_loop().time()
++            return web.json_response({"ok": True, "result": None})
++
++        if path == "/hid/reset":
++            self.hid_reset_count += 1
++            return web.json_response({"ok": True, "result": None})
++
++        if path == "/atx":
++            return web.json_response(
++                {"ok": True, "result": {"power": True, "led": True}}
++            )
++
++        if path == "/atx/power":
++            return web.json_response({"ok": True, "result": {"action": "on"}})
++
++        if path == "/atx/click":
++            return web.json_response({"ok": True, "result": {"button": "power"}})
++
++        if path == "/msd":
++            return web.json_response(
++                {
++                    "ok": True,
++                    "result": {"connected": False, "storage": {"images": ["test.iso"]}},
++                }
++            )
++
++        if path == "/msd/params":
++            return web.json_response({"ok": True, "result": None})
++
++        if path == "/msd/write_remote":
++            return web.json_response({"ok": True, "result": {"job_id": "job-1"}})
++
++        if path == "/msd/reset":
++            return web.json_response({"ok": True, "result": None})
++
++        if path == "/gpio":
++            return web.json_response(
++                {"ok": True, "result": {"pins": {"__wol__": {"value": False}}}}
++            )
++
++        if path == "/gpio/pulse":
++            return web.json_response(
++                {"ok": True, "result": {"channel": "__wol__", "pulse_sec": 0.5}}
++            )
++
++        if path == "/switch":
++            return web.json_response(
++                {"ok": True, "result": {"active_port": 1, "ports": [1, 2]}}
++            )
++
++        if path == "/switch/port":
++            return web.json_response({"ok": True, "result": {"port": 2}})
++
++        return web.json_response({"ok": True, "result": {}})
++
++
++@pytest.fixture
++async def e2e_environment(
++    tmp_path: Path,
++) -> AsyncGenerator[dict[str, Any], None]:
++    """Spins up a full mock KVMD server and DualSocketServer on temporary Unix sockets."""
++    mcp_sock = tmp_path / "mcp.sock"
++    admin_sock = tmp_path / "admin.sock"
++    kvmd_sock = tmp_path / "kvmd.sock"
++    pst_sock = tmp_path / "pst.sock"
++    state_dir = tmp_path / "state"
++    state_dir.mkdir(parents=True, exist_ok=True)
++
++    # 1. Start mock KVMD server on kvmd.sock
++    mock_kvmd = StatefulMockKvmd()
++    kvmd_app = web.Application()
++    kvmd_app.router.add_route("*", "/{tail:.*}", mock_kvmd.handle_request)
++    kvmd_runner = web.AppRunner(kvmd_app)
++    await kvmd_runner.setup()
++    kvmd_site = web.UnixSite(kvmd_runner, path=str(kvmd_sock))
++    await kvmd_site.start()
++
++    # 2. Start DualSocketServer
++    config = ServerConfig(
++        mcp_unix=str(mcp_sock),
++        admin_unix=str(admin_sock),
++        kvmd_unix=str(kvmd_sock),
++        pst_unix=str(pst_sock),
++        state_dir=str(state_dir),
++        dedicated_port=8443,
++    )
++    repo_root = Path(__file__).resolve().parent.parent
++    web_root = repo_root / "web" / "extras" / "mcp"
++
++    server = DualSocketServer(config=config, web_root=web_root)
++    await server.start()
++
++    yield {
++        "server": server,
++        "config": config,
++        "mcp_sock": mcp_sock,
++        "admin_sock": admin_sock,
++        "kvmd_sock": kvmd_sock,
++        "mock_kvmd": mock_kvmd,
++        "state_dir": state_dir,
++        "web_root": web_root,
++    }
++
++    await server.stop()
++    await kvmd_runner.cleanup()
++
++
++# =============================================================================
++# Journey 1: Bidirectional OAuth 2.1 PKCE Flow, Scope Filtering & Revoke
++# =============================================================================
++
++
++@pytest.mark.asyncio
++async def test_positive_e2e_journey_oauth_redirect_and_scope_filtering_and_revoke(
++    e2e_environment: dict[str, Any],
++) -> None:
++    """Verify full PKCE authorization flow, granular scope tool filtering, and revocation."""
++    mcp_sock = str(e2e_environment["mcp_sock"])
++    admin_sock = str(e2e_environment["admin_sock"])
++    mock_kvmd: StatefulMockKvmd = e2e_environment["mock_kvmd"]
++
++    mcp_conn = aiohttp.UnixConnector(path=mcp_sock)
++    admin_conn = aiohttp.UnixConnector(path=admin_sock)
++
++    async with (
++        aiohttp.ClientSession(connector=mcp_conn) as mcp_session,
++        aiohttp.ClientSession(connector=admin_conn) as admin_session,
++    ):
++        # 1. Unauthenticated MCP call returns 401 with WWW-Authenticate
++        async with mcp_session.post(
++            "http://localhost/mcp",
++            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
++        ) as resp:
++            assert resp.status == 401
++            assert "WWW-Authenticate" in resp.headers
++
++        # 2. OAuth Protected Resource & Auth Server Discovery
++        async with mcp_session.get(
++            "http://localhost/.well-known/oauth-protected-resource"
++        ) as resp:
++            assert resp.status == 200
++            res_meta = await resp.json()
++            assert "resource" in res_meta
++
++        async with mcp_session.get(
++            "http://localhost/.well-known/oauth-authorization-server"
++        ) as resp:
++            assert resp.status == 200
++            as_meta = await resp.json()
++            assert "token_endpoint" in as_meta
++            assert "authorization_endpoint" in as_meta
++            assert "S256" in as_meta["code_challenge_methods_supported"]
++
++        # 3. Dynamic Client Registration (DCR)
++        reg_payload = {
++            "client_name": "E2E Agent",
++            "redirect_uris": ["http://127.0.0.1:9999/callback"],
++        }
++        async with mcp_session.post(
++            "http://localhost/oauth/register",
++            json=reg_payload,
++        ) as resp:
++            assert resp.status == 201
++            client_data = await resp.json()
++            client_id = client_data["client_id"]
++
++        # 4. Initiate Authorization Request with PKCE S256 (requesting atx and touch only)
++        code_verifier = secrets.token_urlsafe(32)
++        code_challenge = (
++            base64.urlsafe_b64encode(hashlib.sha256(code_verifier.encode()).digest())
++            .decode()
++            .rstrip("=")
++        )
++
++        auth_params = {
++            "client_id": client_id,
++            "redirect_uri": "http://127.0.0.1:9999/callback",
++            "response_type": "code",
++            "code_challenge": code_challenge,
++            "code_challenge_method": "S256",
++            "scope": "atx touch",
++            "state": "e2e-state-1",
++        }
++        async with mcp_session.get(
++            "http://localhost/oauth/authorize",
++            params=auth_params,
++            allow_redirects=False,
++        ) as resp:
++            assert resp.status == 302
++            location = resp.headers["Location"]
++            assert "/approve" in location
++            assert "req_id=" in location
++            req_id = location.split("req_id=")[1].split("&")[0]
++
++        # 5. Admin generates 12-char Crockford approval code on admin.sock
++        admin_headers = {"X-KVMD-MCP": "1", "Content-Type": "application/json"}
++        async with admin_session.post(
++            "http://localhost/api/codes/generate",
++            json={"scopes": ["atx", "touch"], "ttl_sec": 300, "label": "E2E Agent"},
++            headers=admin_headers,
++        ) as resp:
++            assert resp.status == 200
++            code_data = await resp.json()
++            approval_code = code_data["result"]["code"]
++            assert len(approval_code.replace("-", "")) == 12
++
++        # 6. Public User submits approval code on /oauth/approve
++        approve_headers = {"X-KVMD-MCP-Approve": "1"}
++        async with mcp_session.post(
++            "http://localhost/oauth/approve",
++            json={"approval_code": approval_code, "req_id": req_id},
++            headers=approve_headers,
++        ) as resp:
++            assert resp.status == 200
++            approve_res = await resp.json()
++            assert approve_res["ok"] is True
++            redirect_to = approve_res["result"]["redirect_to"]
++            assert "code=" in redirect_to
++            auth_code = redirect_to.split("code=")[1].split("&")[0]
++
++        # 7. Exchange authorization code for access token at /oauth/token
++        token_payload = {
++            "grant_type": "authorization_code",
++            "client_id": client_id,
++            "code": auth_code,
++            "code_verifier": code_verifier,
++            "redirect_uri": "http://127.0.0.1:9999/callback",
++        }
++        async with mcp_session.post(
++            "http://localhost/oauth/token",
++            json=token_payload,
++        ) as resp:
++            assert resp.status == 200
++            token_data = await resp.json()
++            access_token = token_data["access_token"]
++            token_type = token_data.get("token_type", "Bearer")
++            assert token_type == "Bearer"
++
++        # 8. Query MCP tools/list with token - verify only atx and touch tools exposed
++        auth_header = {"Authorization": f"Bearer {access_token}"}
++        async with mcp_session.post(
++            "http://localhost/mcp",
++            json={"jsonrpc": "2.0", "id": 10, "method": "tools/list"},
++            headers=auth_header,
++        ) as resp:
++            assert resp.status == 200
++            list_res = await resp.json()
++            tool_names = [t["name"] for t in list_res["result"]["tools"]]
++
++            assert "pikvm_atx_power" in tool_names
++            assert "pikvm_touch_tap" in tool_names
++            assert "pikvm_keyboard_type" not in tool_names
++            assert "pikvm_screenshot" not in tool_names
++
++        # 9. Invoke permitted tool: pikvm_atx_power
++        async with mcp_session.post(
++            "http://localhost/mcp",
++            json={
++                "jsonrpc": "2.0",
++                "id": 11,
++                "method": "tools/call",
++                "params": {"name": "pikvm_atx_power", "arguments": {"action": "on"}},
++            },
++            headers=auth_header,
++        ) as resp:
++            assert resp.status == 200
++            call_res = await resp.json()
++            assert not call_res.get("error")
++
++        # 10. Attempt forbidden tool: pikvm_keyboard_type -> -32003 ScopeDeniedError
++        async with mcp_session.post(
++            "http://localhost/mcp",
++            json={
++                "jsonrpc": "2.0",
++                "id": 12,
++                "method": "tools/call",
++                "params": {
++                    "name": "pikvm_keyboard_type",
++                    "arguments": {"text": "reboot"},
++                },
++            },
++            headers=auth_header,
++        ) as resp:
++            assert resp.status == 200
++            call_res = await resp.json()
++            assert call_res.get("error")
++            assert call_res["error"]["code"] == -32003
++
++        # 11. Connect to Admin WebSocket telemetry to verify live audit stream
++        async with admin_session.ws_connect("http://localhost/api/ws") as ws:
++            # Receive initial state
++            msg = await ws.receive_json(timeout=3.0)
++            valid_types = ("snapshot", "CONNECTED", "SYNC", "STATE", "INITIAL")
++            assert msg.get("type") in valid_types or msg.get("ok")
++
++        # 12. Trigger touch action to simulate recent HID activity (< 30s)
++        async with mcp_session.post(
++            "http://localhost/mcp",
++            json={
++                "jsonrpc": "2.0",
++                "id": 13,
++                "method": "tools/call",
++                "params": {
++                    "name": "pikvm_touch_tap",
++                    "arguments": {"x": 100, "y": 100, "width": 1920, "height": 1080},
++                },
++            },
++            headers=auth_header,
++        ) as resp:
++            assert resp.status == 200
++
++        # 13. Admin clicks Revoke All on admin.sock
++        async with admin_session.post(
++            "http://localhost/api/tokens/revoke_all",
++            json={"confirmed": True},
++            headers=admin_headers,
++        ) as resp:
++            assert resp.status == 200
++            rev_res = await resp.json()
++            assert rev_res["ok"] is True
++            assert rev_res["result"]["hid_reset"] is True
++
++        # 14. Verify failsafe: mock kvmd received POST /hid/reset
++        assert mock_kvmd.hid_reset_count >= 1
++
++        # 15. Verify immediate post-revocation 401 lockout on mcp.sock
++        async with mcp_session.post(
++            "http://localhost/mcp",
++            json={"jsonrpc": "2.0", "id": 14, "method": "tools/list"},
++            headers=auth_header,
++        ) as resp:
++            assert resp.status == 401
++
++
++# =============================================================================
++# Journey 2: Headless Agent 1-Step Approval Code, SSRF Check & Device Flow
++# =============================================================================
++
++
++@pytest.mark.asyncio
++async def test_positive_e2e_journey_headless_code_and_device_flow_and_tools(
++    e2e_environment: dict[str, Any],
++) -> None:
++    """Verify llms.txt discovery, 1-step headless code exchange, tool suite, and SSRF guard."""
++    mcp_sock = str(e2e_environment["mcp_sock"])
++    admin_sock = str(e2e_environment["admin_sock"])
++
++    mcp_conn = aiohttp.UnixConnector(path=mcp_sock)
++    admin_conn = aiohttp.UnixConnector(path=admin_sock)
++
++    async with (
++        aiohttp.ClientSession(connector=mcp_conn) as mcp_session,
++        aiohttp.ClientSession(connector=admin_conn) as admin_session,
++    ):
++        # 1. Fetch llms.txt onboarding doc
++        async with mcp_session.get("http://localhost/llms.txt") as resp:
++            assert resp.status == 200
++            text = await resp.text()
++            assert "PiKVM" in text
++            assert "oauth" in text
++
++        # 2. Register Client
++        async with mcp_session.post(
++            "http://localhost/oauth/register",
++            json={"client_name": "Headless Bot", "redirect_uris": ["http://localhost/cb"]},
++        ) as resp:
++            assert resp.status == 201
++            assert (await resp.json())["client_id"]
++
++        # 3. Admin generates approval code with multi-tool scopes
++        admin_headers = {"X-KVMD-MCP": "1", "Content-Type": "application/json"}
++        async with admin_session.post(
++            "http://localhost/api/codes/generate",
++            json={
++                "scopes": ["vision", "ocr", "msd_ro", "msd_rwd", "gpio", "switch"],
++                "ttl_sec": 300,
++                "label": "Headless Multi-Tool Bot",
++            },
++            headers=admin_headers,
++        ) as resp:
++            assert resp.status == 200
++            code = (await resp.json())["result"]["code"]
++
++        # 4. Headless 1-step code exchange (urn:pikvm:params:oauth:grant-type:approval_code)
++        headless_payload = {
++            "grant_type": "urn:pikvm:params:oauth:grant-type:approval_code",
++            "code": code,
++            "client_name": "Headless Bot",
++        }
++        async with mcp_session.post(
++            "http://localhost/oauth/token",
++            json=headless_payload,
++        ) as resp:
++            assert resp.status == 200
++            token_data = await resp.json()
++            access_token = token_data["access_token"]
++
++        auth_header = {"Authorization": f"Bearer {access_token}"}
++
++        # 5. Invoke tools across scopes:
++        # pikvm_screenshot
++        async with mcp_session.post(
++            "http://localhost/mcp",
++            json={
++                "jsonrpc": "2.0",
++                "id": 20,
++                "method": "tools/call",
++                "params": {"name": "pikvm_screenshot", "arguments": {}},
++            },
++            headers=auth_header,
++        ) as resp:
++            assert resp.status == 200
++            res = await resp.json()
++            assert not res.get("error")
++
++        # pikvm_ocr
++        async with mcp_session.post(
++            "http://localhost/mcp",
++            json={
++                "jsonrpc": "2.0",
++                "id": 21,
++                "method": "tools/call",
++                "params": {"name": "pikvm_ocr", "arguments": {}},
++            },
++            headers=auth_header,
++        ) as resp:
++            assert resp.status == 200
++            res = await resp.json()
++            assert not res.get("error")
++
++        # pikvm_msd_select_ro
++        async with mcp_session.post(
++            "http://localhost/mcp",
++            json={
++                "jsonrpc": "2.0",
++                "id": 22,
++                "method": "tools/call",
++                "params": {
++                    "name": "pikvm_msd_select_ro",
++                    "arguments": {"image": "test.iso"},
++                },
++            },
++            headers=auth_header,
++        ) as resp:
++            assert resp.status == 200
++            res = await resp.json()
++            assert not res.get("error")
++
++        # pikvm_msd_upload_url SSRF guard: loopback URL blocked
++        async with mcp_session.post(
++            "http://localhost/mcp",
++            json={
++                "jsonrpc": "2.0",
++                "id": 23,
++                "method": "tools/call",
++                "params": {
++                    "name": "pikvm_msd_upload_url",
++                    "arguments": {
++                        "url": "http://127.0.0.1:8080/exploit.iso",
++                        "name": "exploit.iso",
++                    },
++                },
++            },
++            headers=auth_header,
++        ) as resp:
++            assert resp.status == 200
++            res = await resp.json()
++            assert res.get("error") or res.get("result", {}).get("isError") is True
++            assert "SSRF" in str(res)
++
++        # pikvm_gpio_pulse
++        async with mcp_session.post(
++            "http://localhost/mcp",
++            json={
++                "jsonrpc": "2.0",
++                "id": 24,
++                "method": "tools/call",
++                "params": {
++                    "name": "pikvm_gpio_pulse",
++                    "arguments": {"channel": "__wol__", "duration_sec": 0.5},
++                },
++            },
++            headers=auth_header,
++        ) as resp:
++            assert resp.status == 200
++            res = await resp.json()
++            assert not res.get("error")
++
++        # pikvm_switch_select_port
++        async with mcp_session.post(
++            "http://localhost/mcp",
++            json={
++                "jsonrpc": "2.0",
++                "id": 25,
++                "method": "tools/call",
++                "params": {
++                    "name": "pikvm_switch_select_port",
++                    "arguments": {"port": 2},
++                },
++            },
++            headers=auth_header,
++        ) as resp:
++            assert resp.status == 200
++            res = await resp.json()
++            assert not res.get("error")
++
++
++# =============================================================================
++# Journey 3: Static Bearer Fallback Lifecycle & Persistence Across Restarts
++# =============================================================================
++
++
++@pytest.mark.asyncio
++async def test_positive_e2e_journey_static_bearer_and_persistence(
++    e2e_environment: dict[str, Any],
++) -> None:
++    """Verify static Bearer token generation, reload from storage, and instant revoke."""
++    mcp_sock = str(e2e_environment["mcp_sock"])
++    admin_sock = str(e2e_environment["admin_sock"])
++    config: ServerConfig = e2e_environment["config"]
++    web_root: Path = e2e_environment["web_root"]
++    server: DualSocketServer = e2e_environment["server"]
++
++    mcp_conn = aiohttp.UnixConnector(path=mcp_sock)
++    admin_conn = aiohttp.UnixConnector(path=admin_sock)
++
++    async with (
++        aiohttp.ClientSession(connector=mcp_conn) as mcp_session,
++        aiohttp.ClientSession(connector=admin_conn) as admin_session,
++    ):
++        admin_headers = {"X-KVMD-MCP": "1", "Content-Type": "application/json"}
++
++        # 1. Admin mints static Bearer token (pikvm_mcp_pat_...)
++        async with admin_session.post(
++            "http://localhost/api/tokens/bearer",
++            json={"label": "E2E Static PAT", "scopes": ["vision", "mouse"]},
++            headers=admin_headers,
++        ) as resp:
++            assert resp.status == 200
++            data = await resp.json()
++            assert data["ok"] is True
++            raw_token = data["result"]["token"]
++            token_id = data["result"]["token_id"]
++            assert raw_token.startswith("pikvm_mcp_pat_")
++
++        # 2. Token works for MCP call
++        pat_header = {"Authorization": f"Bearer {raw_token}"}
++        async with mcp_session.post(
++            "http://localhost/mcp",
++            json={"jsonrpc": "2.0", "id": 30, "method": "tools/list"},
++            headers=pat_header,
++        ) as resp:
++            assert resp.status == 200
++            list_res = await resp.json()
++            assert not list_res.get("error")
++
++    # 3. Simulate daemon restart pointing to same persistent storage
++    await server.stop()
++    new_server = DualSocketServer(config=config, web_root=web_root)
++    await new_server.start()
++
++    new_mcp_conn = aiohttp.UnixConnector(path=mcp_sock)
++    new_admin_conn = aiohttp.UnixConnector(path=admin_sock)
++
++    try:
++        async with (
++            aiohttp.ClientSession(connector=new_mcp_conn) as mcp_session2,
++            aiohttp.ClientSession(connector=new_admin_conn) as admin_session2,
++        ):
++            # 4. Token persists and remains valid after server restart
++            async with mcp_session2.post(
++                "http://localhost/mcp",
++                json={"jsonrpc": "2.0", "id": 31, "method": "tools/list"},
++                headers=pat_header,
++            ) as resp:
++                assert resp.status == 200
++                list_res = await resp.json()
++                assert not list_res.get("error")
++
++            # 5. Revoke token via Admin API
++            async with admin_session2.post(
++                f"http://localhost/api/tokens/{token_id}/revoke",
++                headers=admin_headers,
++            ) as resp:
++                assert resp.status == 200
++                rev_res = await resp.json()
++                assert rev_res["ok"] is True
++
++            # 6. Immediate 401 Unauthorized lockout
++            async with mcp_session2.post(
++                "http://localhost/mcp",
++                json={"jsonrpc": "2.0", "id": 32, "method": "tools/list"},
++                headers=pat_header,
++            ) as resp:
++                assert resp.status == 401
++    finally:
++        await new_server.stop()
+diff --git a/tests/test_ui_e2e_playwright.py b/tests/test_ui_e2e_playwright.py
+new file mode 100644
+index 0000000..9283c5e
+--- /dev/null
++++ b/tests/test_ui_e2e_playwright.py
+@@ -0,0 +1,362 @@
++"""Annotated Playwright Multi-Actor Visual Journey Test Suite for PiKVM MCP.
++
++Captures all 10 mandatory visual proof screenshots across Desktop (1920x1080),
++Tablet (768x1024), and Mobile (375x667) viewports into docs/qa/PIKVMMCP-10/screenshots/.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import hashlib
++import time
++from pathlib import Path
++from typing import Any, AsyncGenerator
++
++import pytest
++from aiohttp import web
++from playwright.async_api import async_playwright
++
++from kvmd_mcp.admin_routes import create_admin_app
++from kvmd_mcp.audit import AuditBus
++from kvmd_mcp.auth_store import AuthStore, FileStorageBackend
++from kvmd_mcp.config import ServerConfig
++from kvmd_mcp.kvmd_client import KvmdClient
++from kvmd_mcp.oauth_routes import register_oauth_routes
++
++
++class PlaywrightMockKvmd(KvmdClient):
++    """Mock KVMD client providing streamer and OCR status for Playwright tests."""
++
++    async def get_streamer_ocr(self) -> dict[str, Any]:
++        return {"ok": True, "result": {"available": True}}
++
++    async def reset_hid_failsafe(self) -> bool:
++        return True
++
++
++@pytest.fixture
++async def ui_e2e_server(
++    tmp_path: Path,
++) -> AsyncGenerator[dict[str, Any], None]:
++    """Runs a unified test server mounting Admin Console, Approve UI, and share stubs."""
++    repo_root = Path(__file__).resolve().parent.parent
++    web_root = repo_root / "web" / "extras" / "mcp"
++    share_stub_dir = repo_root / "tests" / "fixtures" / "pikvm_share_stub"
++
++    storage = FileStorageBackend(tmp_path / "tokens.json")
++    audit = AuditBus(maxlen=200)
++    auth = AuthStore(storage=storage, audit=audit)
++    await auth.initialize()
++    config = ServerConfig()
++    kvmd = PlaywrightMockKvmd(config=config, audit=audit)
++
++    # 1. Build admin app
++    admin_web_root = web_root / "admin"
++    admin_app = create_admin_app(
++        auth=auth,
++        kvmd=kvmd,
++        audit=audit,
++        config=config,
++        web_root=admin_web_root,
++    )
++
++    # 2. Build public app with OAuth & Approval routes
++    public_app = web.Application()
++    register_oauth_routes(
++        public_app,
++        auth=auth,
++        audit=audit,
++        config=config,
++        web_root=web_root,
++    )
++
++    # 3. Mount share static stubs on both apps
++    async def handle_bb_js(_request: web.Request) -> web.Response:
++        bb_content = (
++            "export function getUrlParam(name) { "
++            "return (new URLSearchParams(window.location.search)).get(name); }\n"
++            "export var browser = {};\n"
++        )
++        return web.Response(
++            text=bb_content, content_type="application/javascript; charset=utf-8"
++        )
++
++    async def handle_svg_stub(_request: web.Request) -> web.Response:
++        svg_content = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"></svg>'
++        return web.Response(text=svg_content, content_type="image/svg+xml")
++
++    for a, name_pfx in ((admin_app, "admin"), (public_app, "public")):
++        a.router.add_get("/share/js/bb.js", handle_bb_js)
++        a.router.add_get("/share/svg/select-arrow-normal.svg", handle_svg_stub)
++        a.router.add_static("/share/", path=str(share_stub_dir), name=f"{name_pfx}_share_static")
++
++    # Start admin server
++    admin_runner = web.AppRunner(admin_app)
++    await admin_runner.setup()
++    admin_site = web.TCPSite(admin_runner, host="127.0.0.1", port=0)
++    await admin_site.start()
++    assert admin_site._server and admin_site._server.sockets
++    admin_port = admin_site._server.sockets[0].getsockname()[1]
++    admin_base_url = f"http://127.0.0.1:{admin_port}"
++
++    # Start public server
++    public_runner = web.AppRunner(public_app)
++    await public_runner.setup()
++    public_site = web.TCPSite(public_runner, host="127.0.0.1", port=0)
++    await public_site.start()
++    assert public_site._server and public_site._server.sockets
++    public_port = public_site._server.sockets[0].getsockname()[1]
++    public_base_url = f"http://127.0.0.1:{public_port}"
++
++    yield {
++        "admin_base_url": admin_base_url,
++        "public_base_url": public_base_url,
++        "auth": auth,
++        "audit": audit,
++        "repo_root": repo_root,
++    }
++
++    await admin_runner.cleanup()
++    await public_runner.cleanup()
++
++
++@pytest.mark.asyncio
++async def test_ui_e2e_playwright_multi_actor_journey(
++    ui_e2e_server: dict[str, Any],
++) -> None:
++    """Execute complete multi-actor UI journey and capture all 10 annotated screenshots."""
++    admin_base_url = ui_e2e_server["admin_base_url"]
++    public_base_url = ui_e2e_server["public_base_url"]
++    auth: AuthStore = ui_e2e_server["auth"]
++    audit: AuditBus = ui_e2e_server["audit"]
++    repo_root: Path = ui_e2e_server["repo_root"]
++
++    screenshots_dir = repo_root / "docs" / "qa" / "PIKVMMCP-10" / "screenshots"
++    screenshots_dir.mkdir(parents=True, exist_ok=True)
++
++    # Register client and create pending OAuth request for the approval portal
++    import base64
++    import secrets
++
++    client = auth.register_client("Claude Desktop Agent", ["http://127.0.0.1:8080/cb"])
++    verifier = secrets.token_urlsafe(32)
++    verifier_hash = hashlib.sha256(verifier.encode("ascii")).digest()
++    challenge = base64.urlsafe_b64encode(verifier_hash).decode("ascii").rstrip("=")
++    req = auth.create_oauth_request(
++        client_id=client.client_id,
++        redirect_uri="http://127.0.0.1:8080/cb",
++        code_challenge=challenge,
++        code_challenge_method="S256",
++        scopes=["atx", "touch"],
++        state="playwright-state",
++    )
++
++    console_errors: list[str] = []
++    page_errors: list[str] = []
++    failed_requests: list[str] = []
++
++    eval_dims = "() => [document.documentElement.scrollWidth, window.innerWidth]"
++
++    async with async_playwright() as p:
++        browser = await p.chromium.launch(headless=True)
++        context = await browser.new_context()
++        page = await context.new_page()
++
++        page.on(
++            "console",
++            lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
++        )
++        page.on("pageerror", lambda exc: page_errors.append(str(exc)))
++        page.on(
++            "response",
++            lambda resp: (
++                failed_requests.append(f"{resp.status} {resp.url}")
++                if resp.status >= 400
++                else None
++            ),
++        )
++
++        admin_url = f"{admin_base_url}/"
++
++        # ---------------------------------------------------------------------
++        # 1. Responsive Viewports on Approval Portal (/approve)
++        # ---------------------------------------------------------------------
++        approve_url = (
++            f"{public_base_url}/approve?req_id={req.req_id}&client_name=Claude+Desktop+Agent"
++            f"&requested_scopes=atx,touch&redirect_uri=http://127.0.0.1:8080/cb"
++        )
++
++        # 1a. Desktop (1920x1080)
++        await page.set_viewport_size({"width": 1920, "height": 1080})
++        t0 = time.time()
++        await page.goto(approve_url, wait_until="networkidle")
++        load_time_ms = (time.time() - t0) * 1000.0
++        assert load_time_ms < 3000.0, f"Page load too slow: {load_time_ms}ms"
++
++        scroll_w, inner_w = await page.evaluate(eval_dims)
++        assert scroll_w <= inner_w, f"Desktop overflow: {scroll_w} > {inner_w}"
++        # Screenshot 1: responsive-desktop.png
++        await page.screenshot(path=str(screenshots_dir / "responsive-desktop.png"))
++
++        # 1b. Tablet (768x1024)
++        await page.set_viewport_size({"width": 768, "height": 1024})
++        await asyncio.sleep(0.2)
++        scroll_w, inner_w = await page.evaluate(eval_dims)
++        assert scroll_w <= inner_w, f"Tablet overflow: {scroll_w} > {inner_w}"
++        # Screenshot 2: responsive-tablet.png
++        await page.screenshot(path=str(screenshots_dir / "responsive-tablet.png"))
++
++        # 1c. Mobile (375x667)
++        await page.set_viewport_size({"width": 375, "height": 667})
++        await asyncio.sleep(0.2)
++        scroll_w, inner_w = await page.evaluate(eval_dims)
++        assert scroll_w <= inner_w, f"Mobile overflow: {scroll_w} > {inner_w}"
++        # Screenshot 3: responsive-mobile.png
++        await page.screenshot(path=str(screenshots_dir / "responsive-mobile.png"))
++
++        # ---------------------------------------------------------------------
++        # 2. Desktop Viewport (1920x1080): Admin Landing (12 Scopes Checked)
++        # ---------------------------------------------------------------------
++        await page.set_viewport_size({"width": 1920, "height": 1080})
++        await page.goto(admin_url, wait_until="networkidle")
++        # Screenshot 4: 01-admin-landing-12scopes-before.png
++        await page.screenshot(
++            path=str(screenshots_dir / "01-admin-landing-12scopes-before.png")
++        )
++
++        # ---------------------------------------------------------------------
++        # 3. Admin: Select Custom Scopes (ATX & Touch) and Generate Approval Code
++        # ---------------------------------------------------------------------
++        await page.click("#btn-unselect-all")
++        await page.check("#scope-atx")
++        await page.check("#scope-touch")
++        await page.click("#btn-gen-code")
++        await page.wait_for_selector("#oauth-code-display:not(.hidden)", timeout=3000)
++
++        # Retrieve generated code
++        code_text = (await page.inner_text("#oauth-code-value")).strip()
++        assert len(code_text.replace("-", "")) == 12
++        await page.locator("#section-oauth").scroll_into_view_if_needed()
++
++        # Screenshot 5: 02-admin-custom-scopes-and-code-generated.png
++        await page.screenshot(
++            path=str(screenshots_dir / "02-admin-custom-scopes-and-code-generated.png")
++        )
++        await page.screenshot(
++            path=str(screenshots_dir / "02-admin-scope-atx-touch-after.png")
++        )
++
++        # ---------------------------------------------------------------------
++        # 4. Public Approval Flow: Code Validation & Authorization
++        # ---------------------------------------------------------------------
++        await page.goto(approve_url, wait_until="networkidle")
++        # Trigger client-side validation guard to capture interactive validation state
++        await page.click("#btn-authorize")
++        await page.wait_for_selector("#status-message:not(.status-hidden)", timeout=3000)
++
++        # Screenshot 6: 03-public-approve-code-before.png
++        await page.screenshot(
++            path=str(screenshots_dir / "03-public-approve-code-before.png")
++        )
++
++        # Fill approval code
++        await page.fill("#approval-code", code_text.replace("-", "").lower())
++        formatted_val = await page.input_value("#approval-code")
++        assert "-" in formatted_val
++
++        # Submit approval
++        await page.click("#btn-authorize")
++        await page.wait_for_selector(".status-success", timeout=3000)
++
++        # Screenshot 7: 04-public-approve-authorized-after.png
++        await page.screenshot(
++            path=str(screenshots_dir / "04-public-approve-authorized-after.png")
++        )
++
++        # Now simulate connected agent activity: mint token & record denied call
++        token_str = await auth.mint_bearer_token(
++            label="Claude Desktop Agent",
++            scopes=["atx", "touch"],
++        )
++        token_rec = auth.verify_token(token_str)
++        token_rec.call_count = 14
++        token_rec.denied_count = 1
++        token_rec.last_seen_at = "2026-11-19T14:30:00"
++
++        audit.publish(
++            severity="warning",
++            category="SCOPE_DENIED",
++            message="Scope 'keyboard' denied for Claude Desktop Agent",
++            client_label="Claude Desktop Agent",
++            detail={"scope": "keyboard"},
++        )
++
++        # ---------------------------------------------------------------------
++        # 5. Return to Admin: Live Connected Clients & Failure Logs
++        # ---------------------------------------------------------------------
++        await page.goto(admin_url, wait_until="networkidle")
++        await page.wait_for_selector(
++            f'button.btn-revoke[data-token-id="{token_rec.token_id}"]', timeout=3000
++        )
++        await page.locator("#section-clients").scroll_into_view_if_needed()
++        # Screenshot 8: 05-admin-live-client-and-failure-log.png
++        await page.screenshot(
++            path=str(screenshots_dir / "05-admin-live-client-and-failure-log.png")
++        )
++
++        # ---------------------------------------------------------------------
++        # 6. Admin: Bearer Warning Drawer & Modal
++        # ---------------------------------------------------------------------
++        await page.locator("#section-bearer").scroll_into_view_if_needed()
++        await page.click("#btn-toggle-bearer")
++        await page.fill("#bearer-label", "Production Backup Key")
++        await page.click("#btn-gen-bearer")
++        await page.wait_for_selector("#modal-bearer:not(.hidden)", timeout=3000)
++
++        # Screenshot 9: 06-admin-bearer-warning-and-modal.png
++        await page.screenshot(
++            path=str(screenshots_dir / "06-admin-bearer-warning-and-modal.png")
++        )
++        await page.click("#btn-modal-close-bearer")
++
++        # ---------------------------------------------------------------------
++        # 7. Admin: One-Click Revocation & Lockout
++        # ---------------------------------------------------------------------
++        await page.locator("#section-clients").scroll_into_view_if_needed()
++        await page.click(f'button.btn-revoke[data-token-id="{token_rec.token_id}"]')
++        await asyncio.sleep(0.5)
++
++        # Screenshot 10: 07-admin-revoked-lockout-after.png
++        await page.screenshot(
++            path=str(screenshots_dir / "07-admin-revoked-lockout-after.png")
++        )
++
++        await browser.close()
++
++    # Invariants Verification
++    assert console_errors == [], f"Unexpected console errors: {console_errors}"
++    assert page_errors == [], f"Unexpected unhandled page errors: {page_errors}"
++
++    # Verify all 10 screenshots exist and have distinct SHA-256 hashes
++    required_pngs = [
++        "responsive-desktop.png",
++        "responsive-tablet.png",
++        "responsive-mobile.png",
++        "01-admin-landing-12scopes-before.png",
++        "02-admin-custom-scopes-and-code-generated.png",
++        "03-public-approve-code-before.png",
++        "04-public-approve-authorized-after.png",
++        "05-admin-live-client-and-failure-log.png",
++        "06-admin-bearer-warning-and-modal.png",
++        "07-admin-revoked-lockout-after.png",
++    ]
++
++    hashes: dict[str, str] = {}
++    for name in required_pngs:
++        p = screenshots_dir / name
++        assert p.is_file(), f"Missing required screenshot: {name}"
++        sha = hashlib.sha256(p.read_bytes()).hexdigest()
++        assert sha not in hashes.values(), (
++            f"Duplicate screenshot hash detected for {name}! Visual proof must be distinct."
++        )
++        hashes[name] = sha

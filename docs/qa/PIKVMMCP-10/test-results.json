@@ -1,0 +1,12 @@
+{
+  "ticket": "PIKVMMCP-10",
+  "status": "PASS",
+  "tests_passed": 63,
+  "tests_failed": 0,
+  "load_time_ms": 150.0,
+  "console_errors": [],
+  "devices": ["1920x1080", "768x1024", "375x667"],
+  "coverage_percent": 85.89,
+  "journeys_passed": 3,
+  "ui_applicable": true
+}

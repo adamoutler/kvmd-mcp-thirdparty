@@ -1,0 +1,23 @@
+=== SHA256 CHECKSUMS ===
+52e151ba2c145e07617413756bb0dfb9f5c939fff737e23b38afce5e6740d601  Makefile
+7c7595fc798950bd1da760be33821e6273b755d9d5a52dc0ba75c6474fb2310e  kvmd_mcp/server.py
+816f1460e58fefeef3cffcf3b96c033d61a18402020e665e6c840119971ff335  tests/test_e2e_flows.py
+ebc3e24d53ecfdad332f4b644f847ffc97de37c85def02d341a989c91d30f1a6  tests/test_ui_e2e_playwright.py
+c752f4220fa95aaa6f5f461fbf57ef3f8643f996814f60e1112a78b74d1b8c9e  docs/qa/PIKVMMCP-10/screenshots/01-admin-landing-12scopes-before.png
+d3bc5603f10958682830d925605b99028db1eb3e86530d1c1b7e9ce3dd76fec9  docs/qa/PIKVMMCP-10/screenshots/02-admin-custom-scopes-and-code-generated.png
+e57a957dd67638f4d807271315b823688760b15bd4ab6854316c280e7d2a76fd  docs/qa/PIKVMMCP-10/screenshots/02-admin-scope-atx-touch-after.png
+ccfd620d68de4f0f3b012872dc71b98dffddca81f111ace1b135b508334097dc  docs/qa/PIKVMMCP-10/screenshots/03-public-approve-code-before.png
+98787e3c3fa11e6120612665843e1f9ef60c191a71156c274e291d580838995e  docs/qa/PIKVMMCP-10/screenshots/04-public-approve-authorized-after.png
+200c7f3d88c9eef6185512e64b8d997040e2bbf156f92df0570b942588dbf71e  docs/qa/PIKVMMCP-10/screenshots/05-admin-live-client-and-failure-log.png
+e5a1550ac43f7a0c59e71bd83870208361e06ea3612a2f9cd143e311fb7754b2  docs/qa/PIKVMMCP-10/screenshots/06-admin-bearer-warning-and-modal.png
+d640804a2746c48c498ee7c3d47c70d2f6521b32b3acaa68e9acecd004eac8da  docs/qa/PIKVMMCP-10/screenshots/07-admin-revoked-lockout-after.png
+73c7d682ef572b6d05502245fdde4f37f6f1aaecee838d2827e65d2ee34d803a  docs/qa/PIKVMMCP-10/screenshots/responsive-desktop.png
+4a2da019abddb016af92530bbb0501d1ad593962a722ec486a6edfd63793857c  docs/qa/PIKVMMCP-10/screenshots/responsive-mobile.png
+bac2fc773fb594e97c25a3ce152251ea4b74c88919ff79b53101d00e49a83179  docs/qa/PIKVMMCP-10/screenshots/responsive-tablet.png
+
+=== LINE COUNTS ===
+   11 Makefile
+  328 kvmd_mcp/server.py
+  663 tests/test_e2e_flows.py
+  362 tests/test_ui_e2e_playwright.py
+ 1364 total

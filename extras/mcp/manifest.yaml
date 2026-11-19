@@ -1,0 +1,6 @@
+name: MCP / AI Agents
+description: Manage Model Context Protocol AI agent access, scopes, OAuth codes, and live audit logs
+icon: extras/mcp/admin/mcp.svg
+path: extras/mcp/admin
+daemon: kvmd-mcp
+place: 26

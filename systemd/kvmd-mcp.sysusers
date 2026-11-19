@@ -1,0 +1,7 @@
+g kvmd-mcp - -
+u kvmd-mcp - "PiKVM - Model Context Protocol Daemon" /var/lib/kvmd-mcp
+m kvmd-mcp kvmd
+m kvmd-mcp kvmd-selfauth
+m kvmd-mcp kvmd-pst
+m kvmd-mcp kvmd-nginx
+m kvmd-nginx kvmd-mcp

@@ -1,0 +1,34 @@
+[Unit]
+Description=PiKVM - Model Context Protocol (MCP) Daemon
+After=network.target kvmd.service kvmd-pst.service
+Wants=kvmd.service kvmd-pst.service
+
+[Service]
+User=kvmd-mcp
+Group=kvmd-nginx
+SupplementaryGroups=kvmd kvmd-selfauth kvmd-pst
+Type=simple
+Restart=always
+RestartSec=3
+RuntimeDirectory=kvmd-mcp
+RuntimeDirectoryMode=0750
+StateDirectory=kvmd-mcp
+StateDirectoryMode=0700
+UMask=0007
+NoNewPrivileges=yes
+ProtectSystem=strict
+PrivateTmp=yes
+CapabilityBoundingSet=
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+ExecStartPre=-/usr/bin/rm -f /run/kvmd-mcp/mcp.sock /run/kvmd-mcp/admin.sock
+ExecStartPre=/usr/bin/kvmd-mcp-mkconf --output /run/kvmd-mcp/mcp-server.http.conf
+ExecStart=/usr/bin/kvmd-mcp --mcp-unix /run/kvmd-mcp/mcp.sock --admin-unix /run/kvmd-mcp/admin.sock --kvmd-unix /run/kvmd/kvmd.sock --pst-unix /run/kvmd/pst.sock --state-dir /var/lib/kvmd-mcp --web-root /usr/share/kvmd/web
+TimeoutStopSec=5
+
+[Install]
+WantedBy=multi-user.target

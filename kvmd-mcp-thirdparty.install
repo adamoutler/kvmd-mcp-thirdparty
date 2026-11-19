@@ -1,0 +1,60 @@
+# shellcheck disable=SC2148
+
+post_install() {
+	post_upgrade "$1" ""
+}
+
+post_upgrade() {
+	echo "==> Setting up systemd-sysusers for kvmd-mcp ..."
+	systemd-sysusers kvmd-mcp.conf 2>/dev/null || true
+
+	echo "==> Ensuring KVMD-MCP state directory permissions ..."
+	if [ -d /var/lib/kvmd-mcp ]; then
+		chown kvmd-mcp:kvmd-mcp /var/lib/kvmd-mcp || true
+		chmod 700 /var/lib/kvmd-mcp || true
+	fi
+
+	rm -f /run/kvmd-mcp/mcp.sock /run/kvmd-mcp/admin.sock 2>/dev/null || true
+
+	if [ -d /run/systemd/system ]; then
+		echo "==> Reloading systemd daemon ..."
+		systemctl daemon-reload || true
+
+		# Restart kvmd.service so AuthManager.__load_usc_uids() picks up kvmd-mcp group
+		if systemctl is-active --quiet kvmd.service; then
+			echo "==> Restarting kvmd.service for group membership reload ..."
+			systemctl restart kvmd.service || true
+		fi
+
+		echo "==> Enabling and starting kvmd-mcp.service ..."
+		systemctl enable kvmd-mcp.service 2>/dev/null || true
+		systemctl restart kvmd-mcp.service || true
+
+		if systemctl is-active --quiet kvmd-nginx.service; then
+			echo "==> Reloading kvmd-nginx.service to load /extras/mcp ..."
+			if [ -x /usr/bin/kvmd-nginx-mkconf ]; then
+				/usr/bin/kvmd-nginx-mkconf /etc/kvmd/nginx/nginx.conf.mako /run/kvmd/nginx.conf || true
+			fi
+			systemctl reload-or-restart kvmd-nginx.service || true
+		fi
+	fi
+}
+
+pre_remove() {
+	if [ -d /run/systemd/system ]; then
+		systemctl disable --now kvmd-mcp.service 2>/dev/null || true
+	fi
+	rm -f /run/kvmd-mcp/mcp.sock /run/kvmd-mcp/admin.sock 2>/dev/null || true
+}
+
+post_remove() {
+	if [ -d /run/systemd/system ]; then
+		systemctl daemon-reload || true
+		if systemctl is-active --quiet kvmd-nginx.service; then
+			if [ -x /usr/bin/kvmd-nginx-mkconf ]; then
+				/usr/bin/kvmd-nginx-mkconf /etc/kvmd/nginx/nginx.conf.mako /run/kvmd/nginx.conf || true
+			fi
+			systemctl reload-or-restart kvmd-nginx.service || true
+		fi
+	fi
+}

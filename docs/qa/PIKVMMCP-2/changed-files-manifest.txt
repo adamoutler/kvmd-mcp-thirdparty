@@ -1,0 +1,7 @@
+=== SHA256 CHECKSUMS ===
+209cb9debcd99534a2eb2541226164ac0d63d1708f2ff0f12195e5336b973cad  kvmd_mcp/auth_store.py
+b11ed4f283e473af015434afcb1819c6160c967e349e23c2fee583c23e0c11b3  tests/test_auth_store.py
+
+=== LINE COUNTS ===
+  1131 kvmd_mcp/auth_store.py
+   323 tests/test_auth_store.py

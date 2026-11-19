@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "tokens": {
+    "1a15ef72ae8d51b20604dcd86d81d7f880b2585b1ae6b6139e6e1e4c31f9bf34": {
+      "token_hash": "1a15ef72ae8d51b20604dcd86d81d7f880b2585b1ae6b6139e6e1e4c31f9bf34",
+      "token_id": "1a15ef72ae8d",
+      "token_prefix": "pikvm_mcp_pat_Df1Y...",
+      "kind": "bearer",
+      "label": "Production Automation Key",
+      "client_id": "static-admin",
+      "scopes": [
+        "vision",
+        "mouse",
+        "keyboard"
+      ],
+      "created_at": "2026-11-19T18:47:24.983857+00:00",
+      "expires_at": 0.0,
+      "last_seen_at": "",
+      "last_ip": "",
+      "active_tool": "",
+      "call_count": 0,
+      "denied_count": 0,
+      "last_hid_call_ts": 0.0
+    }
+  },
+  "revoked_tombstones": {
+    "e111c167d017011123ea5666547b5952d3216f043d3d5265266371cedd4be72c": {
+      "token_hash": "e111c167d017011123ea5666547b5952d3216f043d3d5265266371cedd4be72c",
+      "token_id": "e111c167d017",
+      "token_prefix": "pikvm_mcp_pat_5B7X...",
+      "kind": "bearer",
+      "label": "Temporary Access",
+      "client_id": "static-admin",
+      "scopes": [
+        "vision"
+      ],
+      "revoked_at": "2026-11-19T18:47:25.019524+00:00",
+      "revoked_ts": 1795114045.0195246
+    }
+  }
+}

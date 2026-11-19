@@ -66,7 +66,11 @@ document.addEventListener("DOMContentLoaded", () => {
     if (llmsLink) llmsLink.href = `${basePath}/llms.txt`;
 
     const codeInput = document.getElementById("approval-code");
+    const prefillCode = params.get("approval_code") || params.get("code") || "";
     if (codeInput) {
+        if (prefillCode) {
+            codeInput.value = formatCode(prefillCode);
+        }
         codeInput.addEventListener("input", (e) => {
             const formatted = formatCode(e.target.value);
             e.target.value = formatted;

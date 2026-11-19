@@ -1,0 +1,139 @@
+{
+  "unauthenticated_401": {
+    "status": 401,
+    "headers": {
+      "WWW-Authenticate": "Bearer realm=\"kvmd-mcp\", resource_metadata=\"http://127.0.0.1:40963/.well-known/oauth-protected-resource\""
+    },
+    "body": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "error": {
+        "code": -32001,
+        "message": "Missing Bearer token. Read http://127.0.0.1:40963/llms.txt and request an approval code at http://127.0.0.1:40963/extras/mcp/admin/."
+      }
+    }
+  },
+  "initialize_200": {
+    "status": 200,
+    "headers": {
+      "Mcp-Session-Id": "59ade31f0271d3f9669cba3de5d11adf"
+    },
+    "body": {
+      "jsonrpc": "2.0",
+      "id": 2,
+      "result": {
+        "protocolVersion": "2025-03-26",
+        "capabilities": {
+          "tools": {
+            "listChanged": true
+          }
+        },
+        "serverInfo": {
+          "name": "kvmd-mcp",
+          "version": "0.1.0"
+        }
+      }
+    }
+  },
+  "tools_list_atx_only": {
+    "status": 200,
+    "body": {
+      "jsonrpc": "2.0",
+      "id": 3,
+      "result": {
+        "tools": [
+          {
+            "name": "pikvm_atx_state",
+            "description": "Inspect ATX power status and LED state",
+            "inputSchema": {
+              "type": "object",
+              "properties": {}
+            }
+          },
+          {
+            "name": "pikvm_atx_power",
+            "description": "Control ATX power state (on, off, off_hard, reset_hard)",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "action": {
+                  "type": "string",
+                  "enum": [
+                    "on",
+                    "off",
+                    "off_hard",
+                    "reset_hard"
+                  ],
+                  "description": "ATX power operation"
+                },
+                "wait": {
+                  "type": "boolean",
+                  "description": "Wait for state transition"
+                }
+              },
+              "required": [
+                "action"
+              ]
+            }
+          },
+          {
+            "name": "pikvm_atx_click",
+            "description": "Press ATX front panel button (power, power_long, reset)",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "button": {
+                  "type": "string",
+                  "enum": [
+                    "power",
+                    "power_long",
+                    "reset"
+                  ],
+                  "description": "ATX button to press"
+                },
+                "wait": {
+                  "type": "boolean",
+                  "description": "Wait for button release"
+                }
+              },
+              "required": [
+                "button"
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "scope_denied_32003": {
+    "status": 200,
+    "body": {
+      "jsonrpc": "2.0",
+      "id": 4,
+      "error": {
+        "code": -32003,
+        "message": "Scope 'keyboard' denied for tool 'pikvm_keyboard_key'. Granted scopes: ['atx']",
+        "data": {
+          "required_scope": "keyboard",
+          "granted_scopes": [
+            "atx"
+          ]
+        }
+      }
+    }
+  },
+  "revoked_token_401": {
+    "status": 401,
+    "headers": {
+      "WWW-Authenticate": "Bearer realm=\"kvmd-mcp\", error=\"invalid_token\", error_description=\"Token revoked at 2026-11-19T19:15:55.405300+00:00\", resource_metadata=\"http://127.0.0.1:40963/.well-known/oauth-protected-resource\""
+    },
+    "body": {
+      "jsonrpc": "2.0",
+      "id": 5,
+      "error": {
+        "code": -32001,
+        "message": "Access token was revoked by the PiKVM administrator at 2026-11-19T19:15:55.405300+00:00. Ask the user to issue a new approval code."
+      }
+    }
+  }
+}

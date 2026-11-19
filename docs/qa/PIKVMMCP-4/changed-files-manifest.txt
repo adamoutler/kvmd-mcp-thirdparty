@@ -1,0 +1,9 @@
+=== SHA256 CHECKSUMS ===
+7d9be72f5612cee89c5e0d5f1893003b140d3a5181d11412b3bfda1ea6daacbe  kvmd_mcp/tools.py
+004ffca172bf1c360e4d95f7eeec6fd9c6f7c044045bb023ee75b16c5b601750  kvmd_mcp/mcp_protocol.py
+24349bfed04ae3d79b19bd5eeca217549d1a23e50ea6072160ecf0ae712afb79  tests/test_mcp_protocol.py
+
+=== LINE COUNTS ===
+   906 kvmd_mcp/tools.py
+   560 kvmd_mcp/mcp_protocol.py
+   502 tests/test_mcp_protocol.py

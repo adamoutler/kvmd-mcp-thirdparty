@@ -1,0 +1,9 @@
+{
+  "ticket": "PIKVMMCP-4",
+  "status": "PASS",
+  "tests_passed": 7,
+  "tests_failed": 0,
+  "load_or_exec_time_ms": 230.0,
+  "errors": [],
+  "ui_applicable": false
+}

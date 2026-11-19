@@ -1,0 +1,1992 @@
+commit 37966e4d8c8221601760ea3355138f520a3b7c29
+Author: Adam Outler <adamoutler@gmail.com>
+Date:   Thu Nov 19 14:16:06 2026 -0500
+
+    feat(mcp): implement Streamable HTTP, Legacy SSE, 12-scope tool registry, and revocation teardown (PIKVMMCP-4)
+
+diff --git a/kvmd_mcp/mcp_protocol.py b/kvmd_mcp/mcp_protocol.py
+new file mode 100644
+index 0000000..df72ddb
+--- /dev/null
++++ b/kvmd_mcp/mcp_protocol.py
+@@ -0,0 +1,560 @@
++"""Zero-dependency Model Context Protocol (MCP) Streamable HTTP and Legacy SSE engine."""
++
++from __future__ import annotations
++
++import asyncio
++import json
++import logging
++import secrets
++from dataclasses import dataclass
++from typing import Any
++from urllib.parse import urlparse
++
++from aiohttp import web
++
++from kvmd_mcp.audit import AuditBus
++from kvmd_mcp.auth_store import AuthStore, TokenRecord
++from kvmd_mcp.config import ServerConfig
++from kvmd_mcp.errors import UnauthorizedError
++from kvmd_mcp.kvmd_client import KvmdClient
++from kvmd_mcp.scopes import expand_scopes
++from kvmd_mcp.tools import TOOL_REGISTRY, get_tools_for_scopes
++
++logger = logging.getLogger(__name__)
++
++MCP_PROTOCOL_VERSION = "2025-03-26"
++SERVER_INFO = {"name": "kvmd-mcp", "version": "0.1.0"}
++
++
++@dataclass
++class ActiveStream:
++    """Active live SSE stream handle."""
++
++    session_id: str
++    token_id: str
++    response: web.StreamResponse
++    queue: asyncio.Queue[bytes | None]
++
++
++class McpProtocolHandler:
++    """Handles MCP Streamable HTTP and Legacy SSE protocols with scope enforcement."""
++
++    def __init__(
++        self,
++        auth: AuthStore,
++        kvmd: KvmdClient,
++        audit: AuditBus,
++        config: ServerConfig,
++    ) -> None:
++        self.auth = auth
++        self.kvmd = kvmd
++        self.audit = audit
++        self.config = config
++        self._active_streams: dict[str, ActiveStream] = {}
++        self._sessions: dict[str, str] = {}  # session_id -> token_id
++        self._revocation_task: asyncio.Task[None] | None = None
++        self._running = False
++
++    async def start(self) -> None:
++        """Start background revocation watcher."""
++        if self._revocation_task is None or self._revocation_task.done():
++            self._running = True
++            self._revocation_task = asyncio.create_task(self._watch_revocations())
++
++    async def close(self) -> None:
++        """Stop background tasks and close all open streams."""
++        self._running = False
++        if self._revocation_task and not self._revocation_task.done():
++            self._revocation_task.cancel()
++            try:
++                await self._revocation_task
++            except asyncio.CancelledError:
++                pass
++            self._revocation_task = None
++
++        for stream in list(self._active_streams.values()):
++            try:
++                await stream.queue.put(None)
++            except Exception:
++                pass
++        self._active_streams.clear()
++
++    async def on_startup(self, app: web.Application) -> None:
++        await self.start()
++
++    async def on_cleanup(self, app: web.Application) -> None:
++        await self.close()
++
++    # =========================================================================
++    # Request Validation & Authentication
++    # =========================================================================
++
++    def _validate_origin(self, request: web.Request) -> bool:
++        """Block cross-origin requests to prevent DNS rebinding attacks."""
++        origin = request.headers.get("Origin")
++        if not origin:
++            return True
++
++        try:
++            parsed = urlparse(origin)
++            if parsed.scheme.lower() not in ("http", "https"):
++                return False
++
++            origin_host = (parsed.hostname or "").lower()
++            host_header = request.host.split(":")[0].lower()
++
++            if origin_host == host_header:
++                return True
++            if origin_host in ("localhost", "127.0.0.1", "::1"):
++                return True
++            return False
++        except Exception:
++            return False
++
++    def _authenticate(
++        self, request: web.Request, req_id: Any = None
++    ) -> tuple[TokenRecord | None, web.Response | None]:
++        """Authenticate request, enforcing Bearer token and rejecting Basic auth."""
++        scheme = request.scheme
++        host = request.host
++        resource_meta = f"{scheme}://{host}/.well-known/oauth-protected-resource"
++
++        auth_header = request.headers.get("Authorization", "").strip()
++
++        # Reject Basic auth explicitly with 401 Bearer challenge
++        if auth_header.lower().startswith("basic "):
++            body = {
++                "jsonrpc": "2.0",
++                "id": req_id,
++                "error": {
++                    "code": -32001,
++                    "message": "Basic auth forbidden on MCP endpoints. Bearer token required.",
++                },
++            }
++            return None, web.json_response(
++                body,
++                status=401,
++                headers={
++                    "WWW-Authenticate": (
++                        f'Bearer realm="kvmd-mcp", resource_metadata="{resource_meta}"'
++                    )
++                },
++            )
++
++        if not auth_header.startswith("Bearer "):
++            body = {
++                "jsonrpc": "2.0",
++                "id": req_id,
++                "error": {
++                    "code": -32001,
++                    "message": (
++                        f"Missing Bearer token. Read {scheme}://{host}/llms.txt and "
++                        f"request an approval code at {scheme}://{host}/extras/mcp/admin/."
++                    ),
++                },
++            }
++            return None, web.json_response(
++                body,
++                status=401,
++                headers={
++                    "WWW-Authenticate": (
++                        f'Bearer realm="kvmd-mcp", resource_metadata="{resource_meta}"'
++                    )
++                },
++            )
++
++        raw_token = auth_header[7:].strip()
++        remote_ip = request.remote or ""
++
++        try:
++            token = self.auth.verify_token(raw_token, remote_ip)
++            return token, None
++        except UnauthorizedError as exc:
++            if exc.reason == "revoked":
++                revoked_at = exc.revoked_at or "previously"
++                body = {
++                    "jsonrpc": "2.0",
++                    "id": req_id,
++                    "error": {
++                        "code": -32001,
++                        "message": (
++                            "Access token was revoked by the PiKVM administrator at "
++                            f"{revoked_at}. Ask the user to issue a new approval code."
++                        ),
++                    },
++                }
++                headers = {
++                    "WWW-Authenticate": (
++                        'Bearer realm="kvmd-mcp", error="invalid_token", '
++                        f'error_description="Token revoked at {revoked_at}", '
++                        f'resource_metadata="{resource_meta}"'
++                    )
++                }
++            else:
++                body = {
++                    "jsonrpc": "2.0",
++                    "id": req_id,
++                    "error": {
++                        "code": -32001,
++                        "message": (
++                            f"Unauthorized: {exc.reason}. Read {scheme}://{host}/llms.txt "
++                            "and request an approval code."
++                        ),
++                    },
++                }
++                headers = {
++                    "WWW-Authenticate": (
++                        f'Bearer realm="kvmd-mcp", error="invalid_token", '
++                        f'error_description="{exc.reason}", '
++                        f'resource_metadata="{resource_meta}"'
++                    )
++                }
++            return None, web.json_response(body, status=401, headers=headers)
++
++    # =========================================================================
++    # JSON-RPC Dispatcher
++    # =========================================================================
++
++    async def _dispatch_rpc(
++        self,
++        request: web.Request,
++        payload: dict[str, Any],
++        token: TokenRecord,
++    ) -> tuple[dict[str, Any] | None, int]:
++        """Dispatch a single JSON-RPC 2.0 request or notification."""
++        req_id = payload.get("id")
++        method = payload.get("method")
++        params = payload.get("params", {})
++        if not isinstance(params, dict):
++            params = {}
++
++        remote_ip = request.remote or ""
++
++        # Notifications without id
++        if method == "notifications/initialized":
++            return None, 202
++
++        if method == "initialize":
++            session_id = secrets.token_hex(16)
++            self._sessions[session_id] = token.token_id
++            self.audit.publish(
++                severity="info",
++                category="CLIENT_CONNECTED",
++                message=f"Client connected: {token.label}",
++                token_id=token.token_id,
++                client_label=token.label,
++                remote_ip=remote_ip,
++                detail={"token_id": token.token_id, "scopes": list(token.scopes)},
++            )
++            result = {
++                "protocolVersion": MCP_PROTOCOL_VERSION,
++                "capabilities": {"tools": {"listChanged": True}},
++                "serverInfo": SERVER_INFO,
++            }
++            return {"jsonrpc": "2.0", "id": req_id, "result": result}, 200
++
++        if method == "ping":
++            return {"jsonrpc": "2.0", "id": req_id, "result": {}}, 200
++
++        if method == "tools/list":
++            tools = get_tools_for_scopes(token.scopes)
++            tools_list = [
++                {
++                    "name": t.name,
++                    "description": t.description,
++                    "inputSchema": t.input_schema,
++                }
++                for t in tools
++            ]
++            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools_list}}, 200
++
++        if method == "tools/call":
++            tool_name = params.get("name", "")
++            arguments = params.get("arguments", {})
++            if not isinstance(arguments, dict):
++                arguments = {}
++
++            if tool_name not in TOOL_REGISTRY:
++                return {
++                    "jsonrpc": "2.0",
++                    "id": req_id,
++                    "error": {"code": -32601, "message": f"Tool '{tool_name}' not found"},
++                }, 200
++
++            tool = TOOL_REGISTRY[tool_name]
++            expanded = expand_scopes(token.scopes)
++
++            # Per-call scope enforcement
++            if tool.required_scope not in expanded:
++                token.denied_count += 1
++                self.audit.publish(
++                    severity="warn",
++                    category="SCOPE_DENIED",
++                    message=f"Scope '{tool.required_scope}' denied for tool '{tool_name}'",
++                    token_id=token.token_id,
++                    client_label=token.label,
++                    remote_ip=remote_ip,
++                    detail={
++                        "tool": tool_name,
++                        "required_scope": tool.required_scope,
++                        "granted_scopes": list(token.scopes),
++                    },
++                )
++                return {
++                    "jsonrpc": "2.0",
++                    "id": req_id,
++                    "error": {
++                        "code": -32003,
++                        "message": (
++                            f"Scope '{tool.required_scope}' denied for tool '{tool_name}'. "
++                            f"Granted scopes: {list(token.scopes)}"
++                        ),
++                        "data": {
++                            "required_scope": tool.required_scope,
++                            "granted_scopes": list(token.scopes),
++                        },
++                    },
++                }, 200
++
++            # Execute tool under active_tool tracking
++            self.auth.record_tool_call(token.token_id, tool_name, tool.required_scope)
++            token.call_count += 1
++            token.active_tool = tool_name
++            try:
++                raw_result = await tool.handler(self.kvmd, arguments)
++
++                # Format content blocks
++                content_blocks: list[dict[str, Any]]
++                if isinstance(raw_result, list) and all(
++                    isinstance(x, dict) and "type" in x for x in raw_result
++                ):
++                    content_blocks = raw_result
++                elif isinstance(raw_result, str):
++                    content_blocks = [{"type": "text", "text": raw_result}]
++                elif isinstance(raw_result, (dict, int, float, bool)):
++                    content_blocks = [{"type": "text", "text": json.dumps(raw_result)}]
++                else:
++                    content_blocks = [{"type": "text", "text": str(raw_result)}]
++
++                self.audit.publish(
++                    severity="info",
++                    category="TOOL_EXECUTION",
++                    message=f"Tool executed: {tool_name}",
++                    token_id=token.token_id,
++                    client_label=token.label,
++                    remote_ip=remote_ip,
++                    detail={"tool": tool_name, "is_hid": tool.is_hid},
++                )
++                return {
++                    "jsonrpc": "2.0",
++                    "id": req_id,
++                    "result": {"content": content_blocks, "isError": False},
++                }, 200
++
++            except Exception as exc:
++                logger.warning("Tool %s execution failed: %s", tool_name, exc)
++                return {
++                    "jsonrpc": "2.0",
++                    "id": req_id,
++                    "result": {
++                        "content": [{"type": "text", "text": f"Error: {exc}"}],
++                        "isError": True,
++                    },
++                }, 200
++            finally:
++                token.active_tool = ""
++
++        # Method not found
++        return {
++            "jsonrpc": "2.0",
++            "id": req_id,
++            "error": {"code": -32601, "message": f"Method '{method}' not found"},
++        }, 200
++
++    # =========================================================================
++    # HTTP Route Handlers
++    # =========================================================================
++
++    async def handle_mcp_post(self, request: web.Request) -> web.Response:
++        """Streamable HTTP POST /mcp endpoint for JSON-RPC operations."""
++        if not self._validate_origin(request):
++            return web.Response(status=403, text="Origin forbidden")
++
++        try:
++            body = await request.json()
++        except Exception:
++            return web.json_response(
++                {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
++                status=400,
++            )
++
++        req_id = body.get("id") if isinstance(body, dict) else None
++        token, auth_err = self._authenticate(request, req_id=req_id)
++        if auth_err is not None:
++            return auth_err
++        assert token is not None
++
++        response_body, status_code = await self._dispatch_rpc(request, body, token)
++        if response_body is None:
++            return web.Response(status=status_code)
++
++        headers: dict[str, str] = {}
++        session_id = request.headers.get("Mcp-Session-Id") or secrets.token_hex(16)
++        headers["Mcp-Session-Id"] = session_id
++
++        return web.json_response(response_body, status=status_code, headers=headers)
++
++    async def handle_mcp_get(self, request: web.Request) -> web.StreamResponse:
++        """Streamable HTTP GET /mcp SSE streaming endpoint."""
++        return await self._handle_sse_stream(request)
++
++    async def handle_mcp_delete(self, request: web.Request) -> web.Response:
++        """Streamable HTTP DELETE /mcp session teardown."""
++        session_id = request.headers.get("Mcp-Session-Id")
++        if session_id and session_id in self._active_streams:
++            stream = self._active_streams.pop(session_id)
++            await stream.queue.put(None)
++        return web.Response(status=200, text="Session closed")
++
++    async def handle_sse_get(self, request: web.Request) -> web.StreamResponse:
++        """Legacy SSE GET /sse endpoint."""
++        return await self._handle_sse_stream(request, is_legacy=True)
++
++    async def handle_messages_post(self, request: web.Request) -> web.Response:
++        """Legacy SSE POST /messages endpoint."""
++        if not self._validate_origin(request):
++            return web.Response(status=403, text="Origin forbidden")
++
++        try:
++            body = await request.json()
++        except Exception:
++            return web.json_response(
++                {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
++                status=400,
++            )
++
++        req_id = body.get("id") if isinstance(body, dict) else None
++        token, auth_err = self._authenticate(request, req_id=req_id)
++        if auth_err is not None:
++            return auth_err
++        assert token is not None
++
++        response_body, status_code = await self._dispatch_rpc(request, body, token)
++        if response_body is None:
++            return web.Response(status=status_code)
++
++        session_id = request.query.get("session_id")
++        if session_id and session_id in self._active_streams:
++            stream = self._active_streams[session_id]
++            data_bytes = f"event: message\ndata: {json.dumps(response_body)}\n\n".encode("utf-8")
++            await stream.queue.put(data_bytes)
++
++        return web.json_response(response_body, status=status_code)
++
++    async def _handle_sse_stream(
++        self, request: web.Request, is_legacy: bool = False
++    ) -> web.StreamResponse:
++        """Common SSE stream handler for both Streamable HTTP and Legacy SSE."""
++        if not self._validate_origin(request):
++            return web.Response(status=403, text="Origin forbidden")
++
++        token, auth_err = self._authenticate(request)
++        if auth_err is not None:
++            return auth_err
++        assert token is not None
++
++        session_id = request.headers.get("Mcp-Session-Id") or secrets.token_hex(16)
++
++        resp = web.StreamResponse(
++            status=200,
++            headers={
++                "Content-Type": "text/event-stream",
++                "Cache-Control": "no-cache",
++                "Connection": "keep-alive",
++                "Mcp-Session-Id": session_id,
++            },
++        )
++        await resp.prepare(request)
++
++        queue: asyncio.Queue[bytes | None] = asyncio.Queue()
++        active_stream = ActiveStream(
++            session_id=session_id,
++            token_id=token.token_id,
++            response=resp,
++            queue=queue,
++        )
++        self._active_streams[session_id] = active_stream
++
++        try:
++            if is_legacy:
++                init_msg = f"event: endpoint\ndata: /messages?session_id={session_id}\n\n".encode(
++                    "utf-8"
++                )
++                await resp.write(init_msg)
++
++            while self._running:
++                data = await queue.get()
++                if data is None:
++                    # Termination sentinel
++                    break
++                await resp.write(data)
++        finally:
++            self._active_streams.pop(session_id, None)
++
++        return resp
++
++    # =========================================================================
++    # Revocation Watcher
++    # =========================================================================
++
++    async def _watch_revocations(self) -> None:
++        """Background task monitoring AuditBus for token revocations and closing streams."""
++        try:
++            async for event in self.audit.subscribe():
++                if not self._running:
++                    break
++                if event.category in ("TOKEN_REVOKED", "REVOKE_ALL"):
++                    revoked_tid = event.token_id
++                    revoked_at = event.detail.get("revoked_at", event.iso_utc)
++                    payload = json.dumps(
++                        {
++                            "jsonrpc": "2.0",
++                            "method": "notifications/auth/revoked",
++                            "params": {"reason": "token_revoked", "revoked_at": revoked_at},
++                        }
++                    )
++                    sse_bytes = f"event: message\ndata: {payload}\n\n".encode("utf-8")
++
++                    for sid, stream in list(self._active_streams.items()):
++                        if event.category == "REVOKE_ALL" or stream.token_id == revoked_tid:
++                            try:
++                                await stream.response.write(sse_bytes)
++                            except Exception:
++                                pass
++                            await stream.queue.put(None)
++        except asyncio.CancelledError:
++            pass
++        except Exception as exc:
++            logger.error("Error in revocation watcher: %s", exc)
++
++
++def register_mcp_routes(
++    app: web.Application,
++    auth: AuthStore,
++    kvmd: KvmdClient,
++    audit: AuditBus,
++    config: ServerConfig,
++) -> McpProtocolHandler:
++    """Register all MCP protocol routes onto the aiohttp Application."""
++    handler = McpProtocolHandler(auth=auth, kvmd=kvmd, audit=audit, config=config)
++
++    app.router.add_post("/mcp", handler.handle_mcp_post)
++    app.router.add_get("/mcp", handler.handle_mcp_get)
++    app.router.add_delete("/mcp", handler.handle_mcp_delete)
++    app.router.add_get("/sse", handler.handle_sse_get)
++    app.router.add_post("/messages", handler.handle_messages_post)
++
++    app.on_startup.append(handler.on_startup)
++    app.on_cleanup.append(handler.on_cleanup)
++
++    return handler
+diff --git a/kvmd_mcp/tools.py b/kvmd_mcp/tools.py
+new file mode 100644
+index 0000000..dc98c23
+--- /dev/null
++++ b/kvmd_mcp/tools.py
+@@ -0,0 +1,906 @@
++"""12-scope MCP tool registry and dispatcher for PiKVM operations."""
++
++from __future__ import annotations
++
++import base64
++import io
++import json
++from dataclasses import dataclass
++from typing import Any, Awaitable, Callable, Iterable
++
++from PIL import Image
++
++from kvmd_mcp.errors import ValidationError
++from kvmd_mcp.kvmd_client import KvmdClient, pixel_to_hid
++from kvmd_mcp.scopes import ALL_SCOPES, expand_scopes
++
++
++@dataclass(frozen=True)
++class ToolSpec:
++    """Specification of an MCP tool, its required scope, schema, and handler."""
++
++    name: str
++    required_scope: str
++    description: str
++    input_schema: dict[str, Any]
++    is_hid: bool
++    handler: Callable[[KvmdClient, dict[str, Any]], Awaitable[Any]]
++
++
++# =============================================================================
++# Tool Handlers
++# =============================================================================
++
++# --- Vision ---
++
++
++async def _handle_screenshot(kvmd: KvmdClient, args: dict[str, Any]) -> list[dict[str, Any]]:
++    preview = args.get("preview", False)
++    quality = args.get("quality")
++    max_width = args.get("max_width")
++    max_height = args.get("max_height")
++
++    jpeg_bytes = await kvmd.get_streamer_snapshot(
++        preview=preview,
++        preview_quality=quality,
++        preview_max_width=max_width,
++        preview_max_height=max_height,
++    )
++
++    if not isinstance(jpeg_bytes, bytes):
++        jpeg_bytes = b""
++
++    width = 1920
++    height = 1080
++    if jpeg_bytes:
++        try:
++            with Image.open(io.BytesIO(jpeg_bytes)) as img:
++                width, height = img.size
++        except Exception:
++            pass
++
++    b64_data = base64.b64encode(jpeg_bytes).decode("ascii")
++    metadata = json.dumps({"width": width, "height": height, "online": True, "format": "jpeg"})
++
++    return [
++        {"type": "image", "data": b64_data, "mimeType": "image/jpeg"},
++        {"type": "text", "text": metadata},
++    ]
++
++
++async def _handle_video_state(kvmd: KvmdClient, args: dict[str, Any]) -> dict[str, Any]:
++    return await kvmd.get_streamer()
++
++
++# --- OCR ---
++
++
++async def _handle_ocr(kvmd: KvmdClient, args: dict[str, Any]) -> list[dict[str, Any]]:
++    langs = args.get("langs", "eng")
++    left = args.get("left")
++    top = args.get("top")
++    right = args.get("right")
++    bottom = args.get("bottom")
++
++    res = await kvmd.get_streamer_snapshot(
++        ocr=True,
++        ocr_langs=langs,
++        ocr_left=left,
++        ocr_top=top,
++        ocr_right=right,
++        ocr_bottom=bottom,
++    )
++    text = res if isinstance(res, str) else str(res)
++    return [{"type": "text", "text": text}]
++
++
++# --- Mouse ---
++
++
++async def _handle_mouse_move(kvmd: KvmdClient, args: dict[str, Any]) -> dict[str, Any]:
++    if "x" in args and "y" in args:
++        x = int(args["x"])
++        y = int(args["y"])
++        width = int(args.get("width", 1920))
++        height = int(args.get("height", 1080))
++        to_x, to_y = pixel_to_hid(x, y, width, height)
++        return await kvmd.send_mouse_move(to_x, to_y)
++
++    delta_x = int(args.get("delta_x", 0))
++    delta_y = int(args.get("delta_y", 0))
++    if not (-127 <= delta_x <= 127):
++        raise ValidationError("delta_x", f"Relative delta_x {delta_x} out of range [-127, 127]")
++    if not (-127 <= delta_y <= 127):
++        raise ValidationError("delta_y", f"Relative delta_y {delta_y} out of range [-127, 127]")
++    return await kvmd.send_mouse_relative(delta_x, delta_y)
++
++
++async def _handle_mouse_click(kvmd: KvmdClient, args: dict[str, Any]) -> dict[str, Any]:
++    button = str(args.get("button", "left"))
++    state = args.get("state")
++    return await kvmd.send_mouse_button(button=button, state=state)
++
++
++async def _handle_mouse_scroll(kvmd: KvmdClient, args: dict[str, Any]) -> dict[str, Any]:
++    delta_x = int(args.get("delta_x", 0))
++    delta_y = int(args.get("delta_y", 0))
++    return await kvmd.send_mouse_wheel(delta_x=delta_x, delta_y=delta_y)
++
++
++async def _handle_mouse_drag(kvmd: KvmdClient, args: dict[str, Any]) -> dict[str, Any]:
++    start_x = int(args["start_x"])
++    start_y = int(args["start_y"])
++    end_x = int(args["end_x"])
++    end_y = int(args["end_y"])
++    width = int(args.get("width", 1920))
++    height = int(args.get("height", 1080))
++    duration_ms = int(args.get("duration_ms", 300))
++    steps = int(args.get("steps", 12))
++
++    await kvmd.touch_swipe(
++        start_x=start_x,
++        start_y=start_y,
++        end_x=end_x,
++        end_y=end_y,
++        width=width,
++        height=height,
++        duration_ms=duration_ms,
++        steps=steps,
++    )
++    return {"ok": True, "result": "drag_completed"}
++
++
++# --- Keyboard ---
++
++
++async def _handle_keyboard_type(kvmd: KvmdClient, args: dict[str, Any]) -> dict[str, Any]:
++    text = str(args.get("text", ""))
++    keymap = args.get("keymap")
++    slow = args.get("slow", False)
++    return await kvmd.hid_print(text=text, keymap=keymap, slow=slow)
++
++
++async def _handle_keyboard_key(kvmd: KvmdClient, args: dict[str, Any]) -> dict[str, Any]:
++    key = str(args.get("key", ""))
++    state = args.get("state")
++    return await kvmd.send_key(key=key, state=state)
++
++
++async def _handle_keyboard_shortcut(kvmd: KvmdClient, args: dict[str, Any]) -> dict[str, Any]:
++    keys = args.get("keys", [])
++    if isinstance(keys, str):
++        keys = [keys]
++    return await kvmd.send_shortcut(keys=keys)
++
++
++async def _handle_hid_reset(kvmd: KvmdClient, args: dict[str, Any]) -> dict[str, Any]:
++    return await kvmd.hid_reset()
++
++
++# --- Touch ---
++
++
++async def _handle_touch_tap(kvmd: KvmdClient, args: dict[str, Any]) -> dict[str, Any]:
++    x = int(args["x"])
++    y = int(args["y"])
++    width = int(args.get("width", 1920))
++    height = int(args.get("height", 1080))
++    hold_ms = int(args.get("hold_ms", 100))
++    await kvmd.touch_tap(x=x, y=y, width=width, height=height, hold_ms=hold_ms)
++    return {"ok": True, "result": "tap_completed"}
++
++
++async def _handle_touch_long_press(kvmd: KvmdClient, args: dict[str, Any]) -> dict[str, Any]:
++    x = int(args["x"])
++    y = int(args["y"])
++    width = int(args.get("width", 1920))
++    height = int(args.get("height", 1080))
++    hold_ms = int(args.get("hold_ms", 600))
++    await kvmd.touch_long_press(x=x, y=y, width=width, height=height, hold_ms=hold_ms)
++    return {"ok": True, "result": "long_press_completed"}
++
++
++async def _handle_touch_swipe(kvmd: KvmdClient, args: dict[str, Any]) -> dict[str, Any]:
++    start_x = int(args["start_x"])
++    start_y = int(args["start_y"])
++    end_x = int(args["end_x"])
++    end_y = int(args["end_y"])
++    width = int(args.get("width", 1920))
++    height = int(args.get("height", 1080))
++    duration_ms = int(args.get("duration_ms", 300))
++    steps = int(args.get("steps", 12))
++    await kvmd.touch_swipe(
++        start_x=start_x,
++        start_y=start_y,
++        end_x=end_x,
++        end_y=end_y,
++        width=width,
++        height=height,
++        duration_ms=duration_ms,
++        steps=steps,
++    )
++    return {"ok": True, "result": "swipe_completed"}
++
++
++# --- ATX ---
++
++
++async def _handle_atx_state(kvmd: KvmdClient, args: dict[str, Any]) -> dict[str, Any]:
++    return await kvmd.get_atx()
++
++
++async def _handle_atx_power(kvmd: KvmdClient, args: dict[str, Any]) -> dict[str, Any]:
++    action = str(args.get("action", ""))
++    wait = args.get("wait", False)
++    return await kvmd.atx_power(action=action, wait=wait)
++
++
++async def _handle_atx_click(kvmd: KvmdClient, args: dict[str, Any]) -> dict[str, Any]:
++    button = str(args.get("button", "power"))
++    wait = args.get("wait", False)
++    return await kvmd.atx_click(button=button, wait=wait)
++
++
++# --- MSD RO ---
++
++
++async def _handle_msd_state(kvmd: KvmdClient, args: dict[str, Any]) -> dict[str, Any]:
++    return await kvmd.get_msd()
++
++
++async def _handle_msd_select_ro(kvmd: KvmdClient, args: dict[str, Any]) -> dict[str, Any]:
++    image = str(args.get("image", ""))
++    cdrom = args.get("cdrom", True)
++    return await kvmd.msd_select_ro(image=image, cdrom=cdrom)
++
++
++async def _handle_msd_connect(kvmd: KvmdClient, args: dict[str, Any]) -> dict[str, Any]:
++    connected = bool(args.get("connected", True))
++    return await kvmd.msd_set_connected(connected=connected)
++
++
++# --- MSD RWD ---
++
++
++async def _handle_msd_upload_url(kvmd: KvmdClient, args: dict[str, Any]) -> Any:
++    url = str(args.get("url", ""))
++    image = args.get("image")
++    prefix = args.get("prefix")
++    timeout = args.get("timeout")
++    return await kvmd.msd_write_remote(url=url, image=image, prefix=prefix, timeout=timeout)
++
++
++async def _handle_msd_upload_base64(kvmd: KvmdClient, args: dict[str, Any]) -> dict[str, Any]:
++    image = str(args.get("image", ""))
++    b64_data = str(args.get("data", ""))
++    prefix = args.get("prefix")
++
++    try:
++        raw_bytes = base64.b64decode(b64_data)
++    except Exception as exc:
++        raise ValidationError("data", f"Invalid base64 encoding: {exc}") from exc
++
++    if len(raw_bytes) > 16 * 1024 * 1024:
++        raise ValidationError(
++            "data", f"Base64 image size ({len(raw_bytes)} bytes) exceeds 16 MiB limit"
++        )
++
++    return await kvmd.msd_write(image=image, data=raw_bytes, prefix=prefix)
++
++
++async def _handle_msd_select_rw(kvmd: KvmdClient, args: dict[str, Any]) -> dict[str, Any]:
++    image = str(args.get("image", ""))
++    cdrom = args.get("cdrom", False)
++    return await kvmd.msd_set_params(image=image, cdrom=cdrom, rw=1)
++
++
++async def _handle_msd_remove(kvmd: KvmdClient, args: dict[str, Any]) -> dict[str, Any]:
++    image = str(args.get("image", ""))
++    return await kvmd.msd_remove(image=image)
++
++
++async def _handle_msd_reset(kvmd: KvmdClient, args: dict[str, Any]) -> dict[str, Any]:
++    return await kvmd.msd_reset()
++
++
++# --- GPIO ---
++
++
++async def _handle_gpio_state(kvmd: KvmdClient, args: dict[str, Any]) -> dict[str, Any]:
++    return await kvmd.get_gpio()
++
++
++async def _handle_gpio_switch(kvmd: KvmdClient, args: dict[str, Any]) -> dict[str, Any]:
++    channel = args.get("channel", "")
++    state = args.get("state", False)
++    wait = args.get("wait", False)
++    return await kvmd.gpio_switch(channel=channel, state=state, wait=wait)
++
++
++async def _handle_gpio_pulse(kvmd: KvmdClient, args: dict[str, Any]) -> dict[str, Any]:
++    channel = args.get("channel", "")
++    delay = args.get("delay", 0.5)
++    wait = args.get("wait", False)
++    return await kvmd.gpio_pulse(channel=channel, delay=delay, wait=wait)
++
++
++# --- Switch ---
++
++
++async def _handle_switch_state(kvmd: KvmdClient, args: dict[str, Any]) -> dict[str, Any]:
++    return await kvmd.get_switch()
++
++
++async def _handle_switch_select_port(kvmd: KvmdClient, args: dict[str, Any]) -> dict[str, Any]:
++    port = args.get("port", "")
++    return await kvmd.switch_set_active(port=port)
++
++
++async def _handle_switch_atx(kvmd: KvmdClient, args: dict[str, Any]) -> dict[str, Any]:
++    port = args.get("port", "")
++    action = args.get("action")
++    button = args.get("button")
++    if action is not None:
++        return await kvmd.switch_atx_power(port=port, action=action)
++    if button is not None:
++        return await kvmd.switch_atx_click(port=port, button=button)
++    raise ValidationError("action", "Either 'action' or 'button' must be specified for switch ATX")
++
++
++# --- HID Config ---
++
++
++async def _handle_hid_set_params(kvmd: KvmdClient, args: dict[str, Any]) -> dict[str, Any]:
++    return await kvmd.hid_set_params(
++        mouse_output=args.get("mouse_output"),
++        keyboard_output=args.get("keyboard_output"),
++        jiggler=args.get("jiggler"),
++    )
++
++
++# --- System ---
++
++
++async def _handle_system_info(kvmd: KvmdClient, args: dict[str, Any]) -> dict[str, Any]:
++    fields = args.get("fields")
++    return await kvmd.get_info(fields=fields)
++
++
++# =============================================================================
++# Tool Registry Map
++# =============================================================================
++
++TOOL_REGISTRY: dict[str, ToolSpec] = {
++    # Vision
++    "pikvm_screenshot": ToolSpec(
++        name="pikvm_screenshot",
++        required_scope="vision",
++        description="Capture live video screen snapshot as JPEG image and dimensions metadata",
++        input_schema={
++            "type": "object",
++            "properties": {
++                "preview": {"type": "boolean", "description": "Request lower quality preview"},
++                "quality": {"type": "integer", "description": "JPEG quality 1-100"},
++                "max_width": {"type": "integer", "description": "Max image width in pixels"},
++                "max_height": {"type": "integer", "description": "Max image height in pixels"},
++            },
++        },
++        is_hid=False,
++        handler=_handle_screenshot,
++    ),
++    "pikvm_video_state": ToolSpec(
++        name="pikvm_video_state",
++        required_scope="vision",
++        description="Read live video streamer status, resolution, and frame rate",
++        input_schema={"type": "object", "properties": {}},
++        is_hid=False,
++        handler=_handle_video_state,
++    ),
++    # OCR
++    "pikvm_ocr": ToolSpec(
++        name="pikvm_ocr",
++        required_scope="ocr",
++        description="Perform Optical Character Recognition on the screen or cropped region",
++        input_schema={
++            "type": "object",
++            "properties": {
++                "langs": {"type": "string", "description": "OCR languages (e.g. 'eng')"},
++                "left": {"type": "integer", "description": "Crop left pixel boundary"},
++                "top": {"type": "integer", "description": "Crop top pixel boundary"},
++                "right": {"type": "integer", "description": "Crop right pixel boundary"},
++                "bottom": {"type": "integer", "description": "Crop bottom pixel boundary"},
++            },
++        },
++        is_hid=False,
++        handler=_handle_ocr,
++    ),
++    # Mouse
++    "pikvm_mouse_move": ToolSpec(
++        name="pikvm_mouse_move",
++        required_scope="mouse",
++        description="Move mouse to absolute pixel coordinates or send relative delta offsets",
++        input_schema={
++            "type": "object",
++            "properties": {
++                "x": {"type": "integer", "description": "Target pixel X coordinate"},
++                "y": {"type": "integer", "description": "Target pixel Y coordinate"},
++                "width": {"type": "integer", "description": "Screen width in pixels (def 1920)"},
++                "height": {"type": "integer", "description": "Screen height in pixels (def 1080)"},
++                "delta_x": {"type": "integer", "description": "Relative delta X [-127..127]"},
++                "delta_y": {"type": "integer", "description": "Relative delta Y [-127..127]"},
++            },
++        },
++        is_hid=True,
++        handler=_handle_mouse_move,
++    ),
++    "pikvm_mouse_click": ToolSpec(
++        name="pikvm_mouse_click",
++        required_scope="mouse",
++        description="Click, press, or release a mouse button",
++        input_schema={
++            "type": "object",
++            "properties": {
++                "button": {
++                    "type": "string",
++                    "enum": ["left", "right", "middle", "up", "down"],
++                    "description": "Mouse button",
++                },
++                "state": {
++                    "type": "boolean",
++                    "description": "True for button press, False for release, omit for click",
++                },
++            },
++            "required": ["button"],
++        },
++        is_hid=True,
++        handler=_handle_mouse_click,
++    ),
++    "pikvm_mouse_scroll": ToolSpec(
++        name="pikvm_mouse_scroll",
++        required_scope="mouse",
++        description="Scroll mouse wheel horizontally or vertically",
++        input_schema={
++            "type": "object",
++            "properties": {
++                "delta_x": {"type": "integer", "description": "Horizontal scroll amount"},
++                "delta_y": {"type": "integer", "description": "Vertical scroll amount"},
++            },
++        },
++        is_hid=True,
++        handler=_handle_mouse_scroll,
++    ),
++    "pikvm_mouse_drag": ToolSpec(
++        name="pikvm_mouse_drag",
++        required_scope="mouse",
++        description="Perform a mouse drag operation from start to end pixel coordinates",
++        input_schema={
++            "type": "object",
++            "properties": {
++                "start_x": {"type": "integer", "description": "Starting pixel X coordinate"},
++                "start_y": {"type": "integer", "description": "Starting pixel Y coordinate"},
++                "end_x": {"type": "integer", "description": "Ending pixel X coordinate"},
++                "end_y": {"type": "integer", "description": "Ending pixel Y coordinate"},
++                "width": {"type": "integer", "description": "Screen width in pixels"},
++                "height": {"type": "integer", "description": "Screen height in pixels"},
++                "duration_ms": {"type": "integer", "description": "Duration in ms (80-3000)"},
++                "steps": {"type": "integer", "description": "Interpolation steps (2-40)"},
++            },
++            "required": ["start_x", "start_y", "end_x", "end_y"],
++        },
++        is_hid=True,
++        handler=_handle_mouse_drag,
++    ),
++    # Keyboard
++    "pikvm_keyboard_type": ToolSpec(
++        name="pikvm_keyboard_type",
++        required_scope="keyboard",
++        description="Type text string via simulated USB keyboard (max 4096 characters)",
++        input_schema={
++            "type": "object",
++            "properties": {
++                "text": {"type": "string", "description": "Text to type"},
++                "keymap": {"type": "string", "description": "Target keymap (e.g. 'us')"},
++                "slow": {"type": "boolean", "description": "Type with small delay between keys"},
++            },
++            "required": ["text"],
++        },
++        is_hid=True,
++        handler=_handle_keyboard_type,
++    ),
++    "pikvm_keyboard_key": ToolSpec(
++        name="pikvm_keyboard_key",
++        required_scope="keyboard",
++        description="Send single key press or release event",
++        input_schema={
++            "type": "object",
++            "properties": {
++                "key": {"type": "string", "description": "Key name or USB HID keycode"},
++                "state": {
++                    "type": "boolean",
++                    "description": "True for down, False for up, omit for stroke",
++                },
++            },
++            "required": ["key"],
++        },
++        is_hid=True,
++        handler=_handle_keyboard_key,
++    ),
++    "pikvm_keyboard_shortcut": ToolSpec(
++        name="pikvm_keyboard_shortcut",
++        required_scope="keyboard",
++        description="Send multi-key shortcut sequence (e.g. ['Control_L', 'Alt_L', 'Delete'])",
++        input_schema={
++            "type": "object",
++            "properties": {
++                "keys": {
++                    "type": "array",
++                    "items": {"type": "string"},
++                    "description": "List of key names to press and release in combination",
++                }
++            },
++            "required": ["keys"],
++        },
++        is_hid=True,
++        handler=_handle_keyboard_shortcut,
++    ),
++    "pikvm_hid_reset": ToolSpec(
++        name="pikvm_hid_reset",
++        required_scope="keyboard",
++        description="Reset keyboard and mouse states to release any stuck keys or buttons",
++        input_schema={"type": "object", "properties": {}},
++        is_hid=True,
++        handler=_handle_hid_reset,
++    ),
++    # Touch
++    "pikvm_touch_tap": ToolSpec(
++        name="pikvm_touch_tap",
++        required_scope="touch",
++        description="Synthesize touch tap at pixel coordinates (requires absolute mouse mode)",
++        input_schema={
++            "type": "object",
++            "properties": {
++                "x": {"type": "integer", "description": "Touch X pixel coordinate"},
++                "y": {"type": "integer", "description": "Touch Y pixel coordinate"},
++                "width": {"type": "integer", "description": "Screen width in pixels"},
++                "height": {"type": "integer", "description": "Screen height in pixels"},
++                "hold_ms": {"type": "integer", "description": "Tap duration in ms (100-5000)"},
++            },
++            "required": ["x", "y"],
++        },
++        is_hid=True,
++        handler=_handle_touch_tap,
++    ),
++    "pikvm_touch_long_press": ToolSpec(
++        name="pikvm_touch_long_press",
++        required_scope="touch",
++        description="Synthesize touch long press at pixel coordinates",
++        input_schema={
++            "type": "object",
++            "properties": {
++                "x": {"type": "integer", "description": "Touch X pixel coordinate"},
++                "y": {"type": "integer", "description": "Touch Y pixel coordinate"},
++                "width": {"type": "integer", "description": "Screen width in pixels"},
++                "height": {"type": "integer", "description": "Screen height in pixels"},
++                "hold_ms": {"type": "integer", "description": "Hold duration in ms (100-5000)"},
++            },
++            "required": ["x", "y"],
++        },
++        is_hid=True,
++        handler=_handle_touch_long_press,
++    ),
++    "pikvm_touch_swipe": ToolSpec(
++        name="pikvm_touch_swipe",
++        required_scope="touch",
++        description="Synthesize multi-step swipe gesture across screen coordinates",
++        input_schema={
++            "type": "object",
++            "properties": {
++                "start_x": {"type": "integer", "description": "Swipe start X coordinate"},
++                "start_y": {"type": "integer", "description": "Swipe start Y coordinate"},
++                "end_x": {"type": "integer", "description": "Swipe end X coordinate"},
++                "end_y": {"type": "integer", "description": "Swipe end Y coordinate"},
++                "width": {"type": "integer", "description": "Screen width in pixels"},
++                "height": {"type": "integer", "description": "Screen height in pixels"},
++                "duration_ms": {"type": "integer", "description": "Swipe duration in ms"},
++                "steps": {"type": "integer", "description": "Interpolation steps (2-40)"},
++            },
++            "required": ["start_x", "start_y", "end_x", "end_y"],
++        },
++        is_hid=True,
++        handler=_handle_touch_swipe,
++    ),
++    # ATX
++    "pikvm_atx_state": ToolSpec(
++        name="pikvm_atx_state",
++        required_scope="atx",
++        description="Inspect ATX power status and LED state",
++        input_schema={"type": "object", "properties": {}},
++        is_hid=False,
++        handler=_handle_atx_state,
++    ),
++    "pikvm_atx_power": ToolSpec(
++        name="pikvm_atx_power",
++        required_scope="atx",
++        description="Control ATX power state (on, off, off_hard, reset_hard)",
++        input_schema={
++            "type": "object",
++            "properties": {
++                "action": {
++                    "type": "string",
++                    "enum": ["on", "off", "off_hard", "reset_hard"],
++                    "description": "ATX power operation",
++                },
++                "wait": {"type": "boolean", "description": "Wait for state transition"},
++            },
++            "required": ["action"],
++        },
++        is_hid=False,
++        handler=_handle_atx_power,
++    ),
++    "pikvm_atx_click": ToolSpec(
++        name="pikvm_atx_click",
++        required_scope="atx",
++        description="Press ATX front panel button (power, power_long, reset)",
++        input_schema={
++            "type": "object",
++            "properties": {
++                "button": {
++                    "type": "string",
++                    "enum": ["power", "power_long", "reset"],
++                    "description": "ATX button to press",
++                },
++                "wait": {"type": "boolean", "description": "Wait for button release"},
++            },
++            "required": ["button"],
++        },
++        is_hid=False,
++        handler=_handle_atx_click,
++    ),
++    # MSD RO
++    "pikvm_msd_state": ToolSpec(
++        name="pikvm_msd_state",
++        required_scope="msd_ro",
++        description="Inspect virtual media (MSD) drive status and mounted image",
++        input_schema={"type": "object", "properties": {}},
++        is_hid=False,
++        handler=_handle_msd_state,
++    ),
++    "pikvm_msd_select_ro": ToolSpec(
++        name="pikvm_msd_select_ro",
++        required_scope="msd_ro",
++        description="Select and mount a virtual media image in read-only mode",
++        input_schema={
++            "type": "object",
++            "properties": {
++                "image": {"type": "string", "description": "Name of image file"},
++                "cdrom": {"type": "boolean", "description": "Emulate CD-ROM (default True)"},
++            },
++            "required": ["image"],
++        },
++        is_hid=False,
++        handler=_handle_msd_select_ro,
++    ),
++    "pikvm_msd_connect": ToolSpec(
++        name="pikvm_msd_connect",
++        required_scope="msd_ro",
++        description="Connect or disconnect virtual media drive from target machine",
++        input_schema={
++            "type": "object",
++            "properties": {
++                "connected": {"type": "boolean", "description": "True to connect, False to eject"}
++            },
++            "required": ["connected"],
++        },
++        is_hid=False,
++        handler=_handle_msd_connect,
++    ),
++    # MSD RWD
++    "pikvm_msd_upload_url": ToolSpec(
++        name="pikvm_msd_upload_url",
++        required_scope="msd_rwd",
++        description="Download remote disk image from HTTP/HTTPS URL with SSRF protection",
++        input_schema={
++            "type": "object",
++            "properties": {
++                "url": {"type": "string", "description": "Remote HTTP or HTTPS URL"},
++                "image": {"type": "string", "description": "Target image filename"},
++                "prefix": {"type": "string", "description": "Storage prefix path"},
++                "timeout": {"type": "integer", "description": "Download timeout in seconds"},
++            },
++            "required": ["url"],
++        },
++        is_hid=False,
++        handler=_handle_msd_upload_url,
++    ),
++    "pikvm_msd_upload_base64": ToolSpec(
++        name="pikvm_msd_upload_base64",
++        required_scope="msd_rwd",
++        description="Upload base64 encoded disk image bytes directly (max 16 MiB)",
++        input_schema={
++            "type": "object",
++            "properties": {
++                "image": {"type": "string", "description": "Target image filename"},
++                "data": {"type": "string", "description": "Base64 encoded binary image bytes"},
++                "prefix": {"type": "string", "description": "Storage prefix path"},
++            },
++            "required": ["image", "data"],
++        },
++        is_hid=False,
++        handler=_handle_msd_upload_base64,
++    ),
++    "pikvm_msd_select_rw": ToolSpec(
++        name="pikvm_msd_select_rw",
++        required_scope="msd_rwd",
++        description="Select and mount a virtual media image in read-write flash drive mode",
++        input_schema={
++            "type": "object",
++            "properties": {
++                "image": {"type": "string", "description": "Name of image file"},
++                "cdrom": {"type": "boolean", "description": "Emulate CD-ROM (default False)"},
++            },
++            "required": ["image"],
++        },
++        is_hid=False,
++        handler=_handle_msd_select_rw,
++    ),
++    "pikvm_msd_remove": ToolSpec(
++        name="pikvm_msd_remove",
++        required_scope="msd_rwd",
++        description="Delete a disk image from PiKVM storage",
++        input_schema={
++            "type": "object",
++            "properties": {
++                "image": {"type": "string", "description": "Name of image file to remove"}
++            },
++            "required": ["image"],
++        },
++        is_hid=False,
++        handler=_handle_msd_remove,
++    ),
++    "pikvm_msd_reset": ToolSpec(
++        name="pikvm_msd_reset",
++        required_scope="msd_rwd",
++        description="Reset virtual media subsystem",
++        input_schema={"type": "object", "properties": {}},
++        is_hid=False,
++        handler=_handle_msd_reset,
++    ),
++    # GPIO
++    "pikvm_gpio_state": ToolSpec(
++        name="pikvm_gpio_state",
++        required_scope="gpio",
++        description="Read state of configured GPIO channels and relays",
++        input_schema={"type": "object", "properties": {}},
++        is_hid=False,
++        handler=_handle_gpio_state,
++    ),
++    "pikvm_gpio_switch": ToolSpec(
++        name="pikvm_gpio_switch",
++        required_scope="gpio",
++        description="Set GPIO channel state (high or low)",
++        input_schema={
++            "type": "object",
++            "properties": {
++                "channel": {"type": "string", "description": "GPIO channel name or number"},
++                "state": {"type": "boolean", "description": "Channel state (True/False)"},
++                "wait": {"type": "boolean", "description": "Wait for state confirmation"},
++            },
++            "required": ["channel", "state"],
++        },
++        is_hid=False,
++        handler=_handle_gpio_switch,
++    ),
++    "pikvm_gpio_pulse": ToolSpec(
++        name="pikvm_gpio_pulse",
++        required_scope="gpio",
++        description="Send timed pulse to GPIO channel",
++        input_schema={
++            "type": "object",
++            "properties": {
++                "channel": {"type": "string", "description": "GPIO channel name or number"},
++                "delay": {"type": "number", "description": "Pulse duration in seconds (def 0.5)"},
++                "wait": {"type": "boolean", "description": "Wait for pulse completion"},
++            },
++            "required": ["channel"],
++        },
++        is_hid=False,
++        handler=_handle_gpio_pulse,
++    ),
++    # Switch
++    "pikvm_switch_state": ToolSpec(
++        name="pikvm_switch_state",
++        required_scope="switch",
++        description="Inspect video/USB switch status and active ports",
++        input_schema={"type": "object", "properties": {}},
++        is_hid=False,
++        handler=_handle_switch_state,
++    ),
++    "pikvm_switch_select_port": ToolSpec(
++        name="pikvm_switch_select_port",
++        required_scope="switch",
++        description="Switch active HDMI video and USB input port",
++        input_schema={
++            "type": "object",
++            "properties": {"port": {"type": "string", "description": "Target port identifier"}},
++            "required": ["port"],
++        },
++        is_hid=False,
++        handler=_handle_switch_select_port,
++    ),
++    "pikvm_switch_atx": ToolSpec(
++        name="pikvm_switch_atx",
++        required_scope="switch",
++        description="Trigger ATX power or click on specific switch port",
++        input_schema={
++            "type": "object",
++            "properties": {
++                "port": {"type": "string", "description": "Target switch port"},
++                "action": {
++                    "type": "string",
++                    "enum": ["on", "off", "off_hard", "reset_hard"],
++                    "description": "Power action",
++                },
++                "button": {
++                    "type": "string",
++                    "enum": ["power", "power_long", "reset"],
++                    "description": "Click button",
++                },
++            },
++            "required": ["port"],
++        },
++        is_hid=False,
++        handler=_handle_switch_atx,
++    ),
++    # HID Config
++    "pikvm_hid_set_params": ToolSpec(
++        name="pikvm_hid_set_params",
++        required_scope="hid_config",
++        description="Configure keyboard, mouse, and mouse jiggler emulation parameters",
++        input_schema={
++            "type": "object",
++            "properties": {
++                "mouse_output": {"type": "boolean", "description": "Enable mouse output"},
++                "keyboard_output": {"type": "boolean", "description": "Enable keyboard output"},
++                "jiggler": {"type": "boolean", "description": "Enable periodic mouse jiggler"},
++            },
++        },
++        is_hid=False,
++        handler=_handle_hid_set_params,
++    ),
++    # System
++    "pikvm_system_info": ToolSpec(
++        name="pikvm_system_info",
++        required_scope="system",
++        description="Read PiKVM system health, version, temperature, and daemon state",
++        input_schema={
++            "type": "object",
++            "properties": {
++                "fields": {
++                    "type": "array",
++                    "items": {"type": "string"},
++                    "description": "Optional list of info fields to retrieve",
++                }
++            },
++        },
++        is_hid=False,
++        handler=_handle_system_info,
++    ),
++}
++
++
++def get_tools_for_scopes(granted_scopes: Iterable[str]) -> list[ToolSpec]:
++    """Return tools available to the given granted scopes (expanding implied scopes)."""
++    expanded = expand_scopes(granted_scopes)
++    return [t for t in TOOL_REGISTRY.values() if t.required_scope in expanded]
++
++
++def get_all_tools() -> list[ToolSpec]:
++    """Return all registered tools across all 12 scopes."""
++    return list(TOOL_REGISTRY.values())
++
++
++# Validation check: Ensure every scope in ALL_SCOPES has at least one registered tool
++for _s in ALL_SCOPES:
++    assert any(
++        t.required_scope == _s for t in TOOL_REGISTRY.values()
++    ), f"Scope {_s} missing in TOOL_REGISTRY"
+diff --git a/tests/test_mcp_protocol.py b/tests/test_mcp_protocol.py
+new file mode 100644
+index 0000000..f0acd54
+--- /dev/null
++++ b/tests/test_mcp_protocol.py
+@@ -0,0 +1,502 @@
++"""Comprehensive unit tests for MCP Streamable HTTP, Legacy SSE, and tool registry."""
++
++from __future__ import annotations
++
++import asyncio
++import base64
++import json
++from pathlib import Path
++from typing import Any
++
++import pytest
++from aiohttp import ClientSession, web
++from aiohttp.test_utils import TestClient, TestServer
++
++from kvmd_mcp.audit import AuditBus
++from kvmd_mcp.auth_store import AuthStore, FileStorageBackend
++from kvmd_mcp.config import ServerConfig
++from kvmd_mcp.kvmd_client import KvmdClient
++from kvmd_mcp.mcp_protocol import register_mcp_routes
++from kvmd_mcp.scopes import ALL_SCOPES
++
++# -----------------------------------------------------------------------------
++# Mock KVMD App & Fixtures
++# -----------------------------------------------------------------------------
++
++
++def create_mock_kvmd_app() -> web.Application:
++    app = web.Application()
++
++    async def mock_handler(request: web.Request) -> web.Response:
++        path = request.path
++        if path == "/streamer/snapshot":
++            # 1x1 synthetic JPEG
++            synthetic_jpeg = (
++                b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x01\x00"
++                b"H\x00H\x00\x00\xff\xdb\x00C\x00\xff\xd9"
++            )
++            return web.Response(body=synthetic_jpeg, content_type="image/jpeg")
++
++        if path == "/atx/power":
++            return web.json_response({"ok": True, "result": None})
++
++        if path == "/hid":
++            return web.json_response(
++                {"ok": True, "result": {"mouse": {"absolute": True}, "keyboard": {}}}
++            )
++
++        if path in (
++            "/hid/events/send_mouse_move",
++            "/hid/events/send_mouse_button",
++            "/hid/events/send_key",
++        ):
++            return web.json_response({"ok": True, "result": None})
++
++        return web.json_response({"ok": True, "result": {}})
++
++    app.router.add_route("*", "/{tail:.*}", mock_handler)
++    return app
++
++
++@pytest.fixture
++async def mock_servers(tmp_path: Path) -> Any:
++    # 1. Mock KVMD server
++    kvmd_app = create_mock_kvmd_app()
++    kvmd_server = TestServer(kvmd_app)
++    await kvmd_server.start_server()
++
++    audit = AuditBus()
++    config = ServerConfig()
++    kvmd_client = KvmdClient(
++        config=config,
++        audit=audit,
++        session_factory=lambda: ClientSession(base_url=f"http://127.0.0.1:{kvmd_server.port}"),
++    )
++
++    # 2. AuthStore with temp storage
++    storage_path = tmp_path / "tokens.json"
++    auth = AuthStore(config=config, storage=FileStorageBackend(storage_path), audit=audit)
++    await auth.initialize()
++
++    # 3. MCP app
++    mcp_app = web.Application()
++    protocol_handler = register_mcp_routes(
++        app=mcp_app,
++        auth=auth,
++        kvmd=kvmd_client,
++        audit=audit,
++        config=config,
++    )
++
++    mcp_server = TestServer(mcp_app)
++    client = TestClient(mcp_server)
++    await client.start_server()
++
++    try:
++        yield {
++            "client": client,
++            "auth": auth,
++            "kvmd": kvmd_client,
++            "audit": audit,
++            "handler": protocol_handler,
++        }
++    finally:
++        await client.close()
++        await mcp_server.close()
++        await kvmd_client.close()
++        await kvmd_server.close()
++        await protocol_handler.close()
++
++
++# =============================================================================
++# 1. POSITIVE TESTS: Full lifecycle (HTTP + SSE), screenshot base64, tool exec
++# =============================================================================
++
++
++@pytest.mark.asyncio
++async def test_positive_mcp_streamable_http_lifecycle(mock_servers: Any) -> None:
++    """Verify Streamable HTTP initialize, tools/list, tools/call, and base64 screenshot."""
++    client: TestClient = mock_servers["client"]
++    auth: AuthStore = mock_servers["auth"]
++    audit: AuditBus = mock_servers["audit"]
++
++    # Mint admin token with all scopes
++    token = await auth.mint_bearer_token("test-agent", ALL_SCOPES)
++    headers = {"Authorization": f"Bearer {token}"}
++
++    # 1. initialize
++    init_req = {
++        "jsonrpc": "2.0",
++        "id": 1,
++        "method": "initialize",
++        "params": {
++            "protocolVersion": "2025-03-26",
++            "capabilities": {},
++            "clientInfo": {"name": "test-client", "version": "1.0"},
++        },
++    }
++    resp = await client.post("/mcp", json=init_req, headers=headers)
++    assert resp.status == 200
++    assert "Mcp-Session-Id" in resp.headers
++    session_id = resp.headers["Mcp-Session-Id"]
++
++    init_res = await resp.json()
++    assert init_res["result"]["protocolVersion"] == "2025-03-26"
++    assert init_res["result"]["capabilities"]["tools"]["listChanged"] is True
++    assert init_res["result"]["serverInfo"]["name"] == "kvmd-mcp"
++
++    # Verify CLIENT_CONNECTED audit event
++    connect_events = audit.recent(limit=10, category="CLIENT_CONNECTED")
++    assert len(connect_events) == 1
++    assert connect_events[0]["client_label"] == "test-agent"
++
++    # 2. tools/list
++    list_req = {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
++    resp = await client.post(
++        "/mcp", json=list_req, headers={**headers, "Mcp-Session-Id": session_id}
++    )
++    assert resp.status == 200
++    list_res = await resp.json()
++    tool_names = [t["name"] for t in list_res["result"]["tools"]]
++    assert "pikvm_screenshot" in tool_names
++    assert "pikvm_atx_power" in tool_names
++    assert "pikvm_touch_tap" in tool_names
++
++    # 3. tools/call pikvm_screenshot (base64 image + metadata)
++    shot_req = {
++        "jsonrpc": "2.0",
++        "id": 3,
++        "method": "tools/call",
++        "params": {"name": "pikvm_screenshot", "arguments": {"preview": True}},
++    }
++    resp = await client.post(
++        "/mcp", json=shot_req, headers={**headers, "Mcp-Session-Id": session_id}
++    )
++    assert resp.status == 200
++    shot_res = await resp.json()
++    assert shot_res["result"]["isError"] is False
++    content = shot_res["result"]["content"]
++    assert len(content) == 2
++    assert content[0]["type"] == "image"
++    assert content[0]["mimeType"] == "image/jpeg"
++    # Verify base64 decodes cleanly to jpeg magic bytes
++    decoded = base64.b64decode(content[0]["data"])
++    assert decoded.startswith(b"\xff\xd8")
++    assert content[1]["type"] == "text"
++    meta = json.loads(content[1]["text"])
++    assert "width" in meta
++    assert "height" in meta
++    assert meta["online"] is True
++
++    # 4. tools/call pikvm_atx_power
++    atx_req = {
++        "jsonrpc": "2.0",
++        "id": 4,
++        "method": "tools/call",
++        "params": {"name": "pikvm_atx_power", "arguments": {"action": "on"}},
++    }
++    resp = await client.post(
++        "/mcp", json=atx_req, headers={**headers, "Mcp-Session-Id": session_id}
++    )
++    assert resp.status == 200
++    atx_res = await resp.json()
++    assert atx_res["result"]["isError"] is False
++
++    # 5. tools/call pikvm_touch_tap
++    tap_req = {
++        "jsonrpc": "2.0",
++        "id": 5,
++        "method": "tools/call",
++        "params": {
++            "name": "pikvm_touch_tap",
++            "arguments": {"x": 100, "y": 150, "width": 1920, "height": 1080},
++        },
++    }
++    resp = await client.post(
++        "/mcp", json=tap_req, headers={**headers, "Mcp-Session-Id": session_id}
++    )
++    assert resp.status == 200
++    tap_res = await resp.json()
++    assert tap_res["result"]["isError"] is False
++
++    # Verify AuditBus recorded live tool executions
++    tool_events = audit.recent(limit=20, category="TOOL_EXECUTION")
++    executed_names = [e["detail"]["tool"] for e in tool_events]
++    assert "pikvm_screenshot" in executed_names
++    assert "pikvm_atx_power" in executed_names
++    assert "pikvm_touch_tap" in executed_names
++
++
++@pytest.mark.asyncio
++async def test_positive_legacy_sse_protocol(mock_servers: Any) -> None:
++    """Verify Legacy SSE GET /sse and POST /messages flow."""
++    client: TestClient = mock_servers["client"]
++    auth: AuthStore = mock_servers["auth"]
++
++    token = await auth.mint_bearer_token("sse-client", ["system"])
++    headers = {"Authorization": f"Bearer {token}"}
++
++    # Connect to GET /sse
++    resp = await client.get("/sse", headers=headers)
++    assert resp.status == 200
++    assert "text/event-stream" in resp.headers.get("Content-Type", "")
++
++    # Read endpoint initial event
++    line1 = await resp.content.readline()
++    line2 = await resp.content.readline()
++    line3 = await resp.content.readline()
++    data_line = (line1 + line2 + line3).decode("utf-8")
++    assert "event: endpoint" in data_line
++    assert "/messages?session_id=" in data_line
++
++    session_id = data_line.split("session_id=")[1].strip()
++
++    # Send POST /messages
++    rpc_req = {"jsonrpc": "2.0", "id": 10, "method": "ping", "params": {}}
++    post_resp = await client.post(
++        f"/messages?session_id={session_id}",
++        json=rpc_req,
++        headers=headers,
++    )
++    assert post_resp.status == 200
++    post_res = await post_resp.json()
++    assert post_res["id"] == 10
++    assert post_res["result"] == {}
++
++
++# =============================================================================
++# 2. NEGATIVE / SECURITY TESTS: Scopes, Basic Auth reject, Origin blocking
++# =============================================================================
++
++
++@pytest.mark.asyncio
++async def test_negative_granular_scope_isolation(mock_servers: Any) -> None:
++    """Verify token scoped ONLY to 'atx' only lists ATX tools and rejects other calls."""
++    client: TestClient = mock_servers["client"]
++    auth: AuthStore = mock_servers["auth"]
++    audit: AuditBus = mock_servers["audit"]
++
++    # Token scoped ONLY to ["atx"]
++    atx_token = await auth.mint_bearer_token("atx-restricted", ["atx"])
++    headers = {"Authorization": f"Bearer {atx_token}"}
++
++    # 1. tools/list must return only ATX tools
++    list_req = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
++    resp = await client.post("/mcp", json=list_req, headers=headers)
++    assert resp.status == 200
++    list_res = await resp.json()
++    tools = list_res["result"]["tools"]
++    tool_names = {t["name"] for t in tools}
++    assert tool_names == {"pikvm_atx_state", "pikvm_atx_power", "pikvm_atx_click"}
++
++    # 2. Attempt unauthorized call to pikvm_keyboard_key
++    key_req = {
++        "jsonrpc": "2.0",
++        "id": 2,
++        "method": "tools/call",
++        "params": {"name": "pikvm_keyboard_key", "arguments": {"key": "Enter"}},
++    }
++    resp = await client.post("/mcp", json=key_req, headers=headers)
++    assert resp.status == 200
++    key_res = await resp.json()
++    assert "error" in key_res
++    assert key_res["error"]["code"] == -32003
++    assert "Scope 'keyboard' denied" in key_res["error"]["message"]
++    assert key_res["error"]["data"]["required_scope"] == "keyboard"
++    assert "atx" in key_res["error"]["data"]["granted_scopes"]
++
++    # 3. Attempt unauthorized call to pikvm_msd_remove
++    msd_req = {
++        "jsonrpc": "2.0",
++        "id": 3,
++        "method": "tools/call",
++        "params": {"name": "pikvm_msd_remove", "arguments": {"image": "test.iso"}},
++    }
++    resp = await client.post("/mcp", json=msd_req, headers=headers)
++    assert resp.status == 200
++    msd_res = await resp.json()
++    assert msd_res["error"]["code"] == -32003
++    assert "msd_rwd" in msd_res["error"]["data"]["required_scope"]
++
++    # Verify AuditBus recorded SCOPE_DENIED
++    denied_events = audit.recent(limit=10, category="SCOPE_DENIED")
++    assert len(denied_events) == 2
++    for dev in denied_events:
++        assert dev["severity"] == "warn"
++
++
++@pytest.mark.asyncio
++async def test_negative_basic_auth_rejection(mock_servers: Any) -> None:
++    """Verify Authorization: Basic ... returns 401 with WWW-Authenticate: Bearer ..."""
++    client: TestClient = mock_servers["client"]
++
++    basic_auth = base64.b64encode(b"admin:admin").decode("ascii")
++    headers = {"Authorization": f"Basic {basic_auth}"}
++
++    req = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
++    resp = await client.post("/mcp", json=req, headers=headers)
++    assert resp.status == 401
++    auth_header = resp.headers.get("WWW-Authenticate", "")
++    assert auth_header.startswith("Bearer ")
++    assert "Basic" not in auth_header
++    assert "resource_metadata=" in auth_header
++
++    body = await resp.json()
++    assert body["error"]["code"] == -32001
++    assert "Basic auth forbidden" in body["error"]["message"]
++
++
++@pytest.mark.asyncio
++async def test_negative_dns_rebinding_origin_blocked(mock_servers: Any) -> None:
++    """Verify evil cross-origin requests are rejected with 403 Forbidden."""
++    client: TestClient = mock_servers["client"]
++    auth: AuthStore = mock_servers["auth"]
++
++    token = await auth.mint_bearer_token("safe-agent", ["system"])
++    headers = {
++        "Authorization": f"Bearer {token}",
++        "Origin": "https://attacker.example.com",
++    }
++
++    req = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
++    resp = await client.post("/mcp", json=req, headers=headers)
++    assert resp.status == 403
++    assert "Origin forbidden" in await resp.text()
++
++
++# =============================================================================
++# 3. BOUNDARY TESTS: Live mid-stream revocation & explicit revocation messages
++# =============================================================================
++
++
++@pytest.mark.asyncio
++async def test_boundary_live_stream_revocation_teardown(mock_servers: Any) -> None:
++    """Verify revoking token terminates live SSE stream within <1.0s and subsequent calls 401."""
++    client: TestClient = mock_servers["client"]
++    auth: AuthStore = mock_servers["auth"]
++
++    token_str = await auth.mint_bearer_token("revocable-agent", ["system", "atx"])
++    token_rec = auth.verify_token(token_str)
++    token_id = token_rec.token_id
++
++    headers = {"Authorization": f"Bearer {token_str}"}
++
++    # Open live stream on GET /mcp
++    stream_resp = await client.get("/mcp", headers=headers)
++    assert stream_resp.status == 200
++
++    # Ensure background listener is running
++    await asyncio.sleep(0.05)
++
++    # Revoke the token
++    revocation_start = asyncio.get_running_loop().time()
++    revoked_success = await auth.revoke_token(token_id)
++    assert revoked_success is True
++
++    # Read notification from SSE stream
++    received_bytes = b""
++    while True:
++        chunk = await stream_resp.content.readline()
++        if not chunk:
++            break
++        received_bytes += chunk
++        if b"notifications/auth/revoked" in received_bytes:
++            break
++
++    elapsed = asyncio.get_running_loop().time() - revocation_start
++    assert elapsed < 1.0, f"Revocation teardown took {elapsed:.3f}s (exceeds 1.0s limit)"
++
++    stream_text = received_bytes.decode("utf-8")
++    assert "notifications/auth/revoked" in stream_text
++    assert "token_revoked" in stream_text
++
++    # Next POST /mcp with revoked token must return 401 with exact revoked_at timestamp
++    post_req = {"jsonrpc": "2.0", "id": 99, "method": "ping"}
++    fail_resp = await client.post("/mcp", json=post_req, headers=headers)
++    assert fail_resp.status == 401
++
++    auth_header = fail_resp.headers.get("WWW-Authenticate", "")
++    assert 'error="invalid_token"' in auth_header
++    assert "Token revoked at" in auth_header
++
++    fail_body = await fail_resp.json()
++    assert fail_body["error"]["code"] == -32001
++    assert "Access token was revoked by the PiKVM administrator at" in fail_body["error"]["message"]
++    assert "Ask the user to issue a new approval code." in fail_body["error"]["message"]
++
++
++@pytest.mark.asyncio
++async def test_capture_wire_samples(mock_servers: Any, tmp_path: Path) -> None:
++    """Capture wire samples for docs/qa/PIKVMMCP-4/wire-samples.json."""
++    client: TestClient = mock_servers["client"]
++    auth: AuthStore = mock_servers["auth"]
++
++    samples: dict[str, Any] = {}
++
++    # 1. Unauthenticated 401
++    resp1 = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"})
++    samples["unauthenticated_401"] = {
++        "status": resp1.status,
++        "headers": {"WWW-Authenticate": resp1.headers.get("WWW-Authenticate", "")},
++        "body": await resp1.json(),
++    }
++
++    # 2. initialize 200
++    token_all = await auth.mint_bearer_token("wire-all", ALL_SCOPES)
++    resp2 = await client.post(
++        "/mcp",
++        json={"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {}},
++        headers={"Authorization": f"Bearer {token_all}"},
++    )
++    samples["initialize_200"] = {
++        "status": resp2.status,
++        "headers": {"Mcp-Session-Id": resp2.headers.get("Mcp-Session-Id", "")},
++        "body": await resp2.json(),
++    }
++
++    # 3. tools_list_atx_only
++    token_atx = await auth.mint_bearer_token("wire-atx", ["atx"])
++    resp3 = await client.post(
++        "/mcp",
++        json={"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
++        headers={"Authorization": f"Bearer {token_atx}"},
++    )
++    samples["tools_list_atx_only"] = {
++        "status": resp3.status,
++        "body": await resp3.json(),
++    }
++
++    # 4. scope_denied_32003
++    resp4 = await client.post(
++        "/mcp",
++        json={
++            "jsonrpc": "2.0",
++            "id": 4,
++            "method": "tools/call",
++            "params": {"name": "pikvm_keyboard_key", "arguments": {"key": "Tab"}},
++        },
++        headers={"Authorization": f"Bearer {token_atx}"},
++    )
++    samples["scope_denied_32003"] = {
++        "status": resp4.status,
++        "body": await resp4.json(),
++    }
++
++    # 5. revoked_token_401
++    token_rev = await auth.mint_bearer_token("wire-rev", ["system"])
++    tid = auth.verify_token(token_rev).token_id
++    await auth.revoke_token(tid)
++    resp5 = await client.post(
++        "/mcp",
++        json={"jsonrpc": "2.0", "id": 5, "method": "ping"},
++        headers={"Authorization": f"Bearer {token_rev}"},
++    )
++    samples["revoked_token_401"] = {
++        "status": resp5.status,
++        "headers": {"WWW-Authenticate": resp5.headers.get("WWW-Authenticate", "")},
++        "body": await resp5.json(),
++    }
++
++    # Write samples directly to /tmp/wire-samples.json
++    Path("/tmp/wire-samples.json").write_text(json.dumps(samples, indent=2), encoding="utf-8")
++    assert len(samples) == 5

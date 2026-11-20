@@ -73,12 +73,17 @@ def register_oauth_routes(
 ) -> None:
     """Register public discovery, OAuth 2.1, and Code-Entry Approval routes."""
     root_dir = web_root or (Path(__file__).resolve().parent.parent / "web" / "extras" / "mcp")
-    browser_approved_tokens: dict[str, tuple[str, float]] = {}
+    browser_approved_tokens: dict[str, tuple[str, tuple[str, ...], int, float]] = {}
+    agent_redeemed_codes: dict[str, tuple[str, tuple[str, ...], int, float]] = {}
     latest_browser_token: list[tuple[str, float]] = []
 
     def _normalize_code(raw: str) -> str:
         clean = "".join(ch for ch in raw.upper() if ch.isalnum())
         return clean.replace("I", "1").replace("L", "1").replace("O", "0")
+
+    def _format_code(raw: str) -> str:
+        norm = _normalize_code(raw)[:12]
+        return "-".join(norm[i : i + 4] for i in range(0, len(norm), 4))
 
     # -------------------------------------------------------------------------
     # Discovery: /.well-known and /llms.txt
@@ -246,6 +251,13 @@ def register_oauth_routes(
             raise web.HTTPNotFound(text="Approval page not found")
 
         content = index_file.read_text(encoding="utf-8")
+        raw_qcode = request.query.get("approval_code") or request.query.get("code") or ""
+        formatted_qcode = _format_code(raw_qcode)
+        if formatted_qcode:
+            content = content.replace(
+                'placeholder="XXXX-XXXX-XXXX"',
+                f'placeholder="XXXX-XXXX-XXXX" value="{formatted_qcode}"',
+            )
         headers = {
             "Content-Security-Policy": (
                 "default-src 'self'; style-src 'self'; script-src 'self'; "
@@ -281,6 +293,10 @@ def register_oauth_routes(
         pending_id = str(body.get("pending_id", "")).strip()
         remote_ip = request.remote or "127.0.0.1"
 
+        now = time.time()
+        norm_code = _normalize_code(approval_code)
+        already_minted_token: str | None = None
+
         try:
             scopes, ttl_sec, _ = auth.redeem_approval_code_scopes(approval_code, remote_ip)
         except RateLimitedError as e:
@@ -294,9 +310,30 @@ def register_oauth_routes(
                 headers={"Retry-After": str(e.retry_after_sec)},
             )
         except UnauthorizedError:
-            return web.json_response(
-                {"ok": False, "error": "Invalid or expired approval code"}, status=400
-            )
+            if norm_code and norm_code in agent_redeemed_codes:
+                tok, r_scopes, r_ttl, exp = agent_redeemed_codes[norm_code]
+                if now < exp:
+                    scopes = r_scopes
+                    ttl_sec = r_ttl
+                    already_minted_token = tok
+                else:
+                    return web.json_response(
+                        {"ok": False, "error": "Invalid or expired approval code"}, status=400
+                    )
+            elif norm_code and norm_code in browser_approved_tokens:
+                tok, b_scopes, b_ttl, exp = browser_approved_tokens[norm_code]
+                if now < exp:
+                    scopes = b_scopes
+                    ttl_sec = b_ttl
+                    already_minted_token = tok
+                else:
+                    return web.json_response(
+                        {"ok": False, "error": "Invalid or expired approval code"}, status=400
+                    )
+            else:
+                return web.json_response(
+                    {"ok": False, "error": "Invalid or expired approval code"}, status=400
+                )
 
         # Case 1: OAuth authorization code request
         if req_id:
@@ -328,7 +365,6 @@ def register_oauth_routes(
             return web.json_response({"ok": True, "result": {"approved_pending": pending_id}})
 
         # Case 3: Direct Browser Code Approval (/extras/mcp or /extras/mcp/approve)
-        now = time.time()
         approved_pending_ids: list[str] = []
         for pid, preq in list(getattr(auth, "_pending_requests", {}).items()):
             if getattr(preq, "status", "") == "pending" and now < getattr(preq, "expires_at", 0):
@@ -336,13 +372,15 @@ def register_oauth_routes(
                 if ok:
                     approved_pending_ids.append(pid)
 
-        direct_token = await auth.mint_bearer_token(
-            label="Browser-Authorized Agent",
-            scopes=list(scopes),
-            ttl_sec=ttl_sec,
-        )
-        norm_code = _normalize_code(approval_code)
-        browser_approved_tokens[norm_code] = (direct_token, now + 300.0)
+        if already_minted_token is not None:
+            direct_token = already_minted_token
+        else:
+            direct_token = await auth.mint_bearer_token(
+                label="Browser-Authorized Agent",
+                scopes=list(scopes),
+                ttl_sec=ttl_sec,
+            )
+        browser_approved_tokens[norm_code] = (direct_token, scopes, ttl_sec, now + 300.0)
         latest_browser_token.clear()
         latest_browser_token.append((direct_token, now + 300.0))
 
@@ -462,7 +500,11 @@ def register_oauth_routes(
 
             claimed_token: str | None = None
             if norm_code and norm_code in browser_approved_tokens:
-                tok, exp = browser_approved_tokens.pop(norm_code)
+                tok, _b_scopes, _b_ttl, exp = browser_approved_tokens[norm_code]
+                if now < exp:
+                    claimed_token = tok
+            elif norm_code and norm_code in agent_redeemed_codes:
+                tok, _r_scopes, _r_ttl, exp = agent_redeemed_codes[norm_code]
                 if now < exp:
                     claimed_token = tok
             elif (not norm_code or norm_code == "BROWSER") and latest_browser_token:
@@ -506,6 +548,13 @@ def register_oauth_routes(
                 if token_rec.expires_at > 0
                 else 86400
             )
+            if norm_code:
+                agent_redeemed_codes[norm_code] = (
+                    access_token,
+                    token_rec.scopes,
+                    expires_in,
+                    now + 300.0,
+                )
             return web.json_response(
                 {
                     "access_token": access_token,

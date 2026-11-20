@@ -223,6 +223,15 @@ def register_admin_routes(
 ) -> None:
     """Register all hardened admin REST, WebSocket telemetry, and UI routes."""
     service = AdminService(auth, kvmd, audit, config, web_root)
+    active_ws: set[web.WebSocketResponse] = set()
+
+    async def _close_all_ws(_app: web.Application) -> None:
+        for ws_conn in list(active_ws):
+            if not ws_conn.closed:
+                await ws_conn.close()
+        active_ws.clear()
+
+    app.on_shutdown.append(_close_all_ws)
 
     # -------------------------------------------------------------------------
     # REST Endpoints
@@ -511,6 +520,7 @@ def register_admin_routes(
 
         ws = web.WebSocketResponse(heartbeat=15.0)
         await ws.prepare(request)
+        active_ws.add(ws)
 
         # Send initial snapshot
         snapshot = await service.build_status_snapshot()
@@ -554,6 +564,7 @@ def register_admin_routes(
         finally:
             push_task.cancel()
             service.audit._subscribers.discard(queue)
+            active_ws.discard(ws)
             if not ws.closed:
                 await ws.close()
 

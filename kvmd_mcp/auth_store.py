@@ -340,6 +340,29 @@ class ApprovalCodeRecord:
     created_at: float
     expires_at: float
 
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize approval code record (HMAC only, never raw code)."""
+        return {
+            "code_hmac": self.code_hmac,
+            "scopes": list(self.scopes),
+            "ttl_sec": self.ttl_sec,
+            "label": self.label,
+            "created_at": self.created_at,
+            "expires_at": self.expires_at,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> ApprovalCodeRecord:
+        """Deserialize approval code record."""
+        return cls(
+            code_hmac=d["code_hmac"],
+            scopes=tuple(d.get("scopes", ())),
+            ttl_sec=int(d.get("ttl_sec", 300)),
+            label=d.get("label", ""),
+            created_at=float(d.get("created_at", 0.0)),
+            expires_at=float(d.get("expires_at", 0.0)),
+        )
+
 
 @dataclass(frozen=True)
 class ClientRecord:
@@ -446,6 +469,24 @@ class AuthStore:
                 except Exception:
                     continue
 
+            # Load persistent HMAC secret and active approval codes across restarts
+            saved_secret = data.get("boot_secret_hex")
+            if isinstance(saved_secret, str) and len(saved_secret) == 64:
+                try:
+                    self._boot_secret = bytes.fromhex(saved_secret)
+                except ValueError:
+                    pass
+
+            raw_codes = data.get("approval_codes", {})
+            if isinstance(raw_codes, dict):
+                for c_dict in raw_codes.values():
+                    try:
+                        c_rec = ApprovalCodeRecord.from_dict(c_dict)
+                        if c_rec.expires_at > now:
+                            self._approval_codes[c_rec.code_hmac] = c_rec
+                    except Exception:
+                        continue
+
             # Load tombstones (retained for 24 hours)
             cutoff_24h = now - 86400.0
             raw_tombstones = data.get("revoked_tombstones", {})
@@ -459,10 +500,17 @@ class AuthStore:
 
     async def _flush_storage(self) -> None:
         """Persist state to storage backend under lock (never plaintext tokens)."""
+        now = time.time()
         data: dict[str, Any] = {
             "version": 1,
+            "boot_secret_hex": self._boot_secret.hex(),
             "tokens": {h: t.to_dict() for h, t in self._tokens.items()},
             "revoked_tombstones": {h: t.to_dict() for h, t in self._tombstones.items()},
+            "approval_codes": {
+                h: c.to_dict()
+                for h, c in self._approval_codes.items()
+                if c.expires_at > now
+            },
         }
         await self.storage.save(data)
 
@@ -698,6 +746,11 @@ class AuthStore:
             expires_at=now + effective_ttl,
         )
         self._approval_codes[code_hmac] = record
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(self._flush_storage())
+        except RuntimeError:
+            pass
         return formatted
 
     def redeem_approval_code_scopes(

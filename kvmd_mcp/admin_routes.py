@@ -101,7 +101,23 @@ class AdminService:
 
         pending_requests = [
             {
+                "pending_id": r.req_id,
+                "user_code": r.user_code,
+                "client_name": f"{r.client_name} ({r.user_code})" if r.user_code else r.client_name,
+                "requested_scopes": list(r.requested_scopes),
+                "note": f"OAuth 2.0 PKCE ({r.redirect_uri})",
+                "remote_ip": r.remote_ip or "OAuth 2.0 PKCE",
+                "created_at": r.created_at,
+                "expires_at": r.expires_at,
+                "status": r.status,
+                "approved_scopes": [],
+            }
+            for r in getattr(self.auth, "_oauth_requests", {}).values()
+            if r.status == "pending" and now < r.expires_at
+        ] + [
+            {
                 "pending_id": r.pending_id,
+                "user_code": r.pending_id,
                 "client_name": r.client_name,
                 "requested_scopes": list(r.requested_scopes),
                 "note": r.note,
@@ -361,6 +377,55 @@ def register_admin_routes(
             except Exception:
                 pass
 
+        # 1. Check OAuth 2.0 PKCE requests first (Dash parity)
+        oauth_req = getattr(service.auth, "_oauth_requests", {}).get(pending_id)
+        if (
+            oauth_req is not None
+            and oauth_req.status == "pending"
+            and time.time() < oauth_req.expires_at
+        ):
+            raw_scopes = body.get("scopes")
+            if raw_scopes is not None:
+                try:
+                    valid_scopes = validate_scopes(expand_scopes(raw_scopes))
+                except ValidationError as exc:
+                    return web.json_response(
+                        {"ok": False, "error": f"Invalid scopes: {exc}"}, status=400
+                    )
+            else:
+                valid_scopes = oauth_req.requested_scopes
+
+            ttl_sec = int(body.get("ttl_sec", 86400))
+            auth_code = service.auth.approve_oauth_request(
+                pending_id, approved_scopes=valid_scopes, ttl_sec=ttl_sec
+            )
+            service.audit.publish(
+                severity="info",
+                category="REQUEST_APPROVED",
+                message=(
+                    f"OAuth request {oauth_req.user_code} approved "
+                    f"for '{oauth_req.client_name}'"
+                ),
+                client_label=oauth_req.client_name,
+                detail={
+                    "pending_id": pending_id,
+                    "user_code": oauth_req.user_code,
+                    "scopes": list(valid_scopes),
+                },
+            )
+            return web.json_response(
+                {
+                    "ok": True,
+                    "result": {
+                        "pending_id": pending_id,
+                        "approved": True,
+                        "code": auth_code,
+                        "redirect_url": oauth_req.redirect_url,
+                    },
+                }
+            )
+
+        # 2. Check agent-initiated device requests
         req_record = getattr(service.auth, "_pending_requests", {}).get(pending_id)
         if (
             req_record is None
@@ -409,6 +474,36 @@ def register_admin_routes(
 
     async def handle_reject_request(request: web.Request) -> web.Response:
         pending_id = request.match_info.get("pending_id", "")
+
+        # 1. Check OAuth 2.0 PKCE requests first (Dash parity)
+        oauth_req = getattr(service.auth, "_oauth_requests", {}).get(pending_id)
+        if (
+            oauth_req is not None
+            and oauth_req.status == "pending"
+            and time.time() < oauth_req.expires_at
+        ):
+            service.auth.deny_oauth_request(pending_id)
+            service.audit.publish(
+                severity="warning",
+                category="REQUEST_REJECTED",
+                message=(
+                    f"OAuth request {oauth_req.user_code} rejected "
+                    f"for '{oauth_req.client_name}'"
+                ),
+                client_label=oauth_req.client_name,
+                detail={"pending_id": pending_id, "user_code": oauth_req.user_code},
+            )
+            return web.json_response(
+                {
+                    "ok": True,
+                    "result": {
+                        "pending_id": pending_id,
+                        "rejected": True,
+                        "redirect_url": oauth_req.redirect_url,
+                    },
+                }
+            )
+
         req_record = getattr(service.auth, "_pending_requests", {}).get(pending_id)
         if (
             req_record is None

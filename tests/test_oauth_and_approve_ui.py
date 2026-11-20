@@ -202,6 +202,140 @@ async def test_positive_pkce_browser_flow_and_headless_token(
 
 
 @pytest.mark.asyncio
+async def test_positive_dash_style_oauth_polling_admin_click_approve_and_refresh_token(
+    oauth_test_server: dict[str, Any],
+) -> None:
+    """Verify Dash-style OAuth 2.0 + PKCE polling, admin approve/deny, and refresh_token."""
+    base_url = oauth_test_server["base_url"]
+    auth: AuthStore = oauth_test_server["auth"]
+
+    async with ClientSession() as session:
+        # 1. Wildcard .well-known GET & HEAD discovery
+        for wk_url in (
+            f"{base_url}/.well-known/oauth-protected-resource",
+            f"{base_url}/.well-known/oauth-protected-resource/extras/mcp/mcp",
+            f"{base_url}/.well-known/oauth-authorization-server",
+            f"{base_url}/.well-known/oauth-authorization-server/extras/mcp/mcp",
+            f"{base_url}/.well-known/openid-configuration",
+            f"{base_url}/.well-known/openid-configuration/extras/mcp/mcp",
+        ):
+            async with session.head(wk_url) as h_resp:
+                assert h_resp.status == 200
+            async with session.get(wk_url) as g_resp:
+                assert g_resp.status == 200
+                meta = await g_resp.json()
+                assert meta
+
+        # 2. Register client via DCR
+        async with session.post(
+            f"{base_url}/oauth/register",
+            json={"client_name": "Dash Style Codex", "redirect_uris": ["http://127.0.0.1:4321/cb"]},
+        ) as reg_resp:
+            assert reg_resp.status == 201
+            reg_data = await reg_resp.json()
+            client_id = reg_data["client_id"]
+            assert "refresh_token" in reg_data["grant_types"]
+
+        # 3. Client metadata lookup endpoint (/oauth/clients/{client_id})
+        async with session.get(f"{base_url}/oauth/clients/{client_id}") as cl_resp:
+            assert cl_resp.status == 200
+            cl_data = await cl_resp.json()
+            assert cl_data["client_name"] == "Dash Style Codex"
+
+        # 4. Initiate OAuth authorize request
+        verifier = secrets.token_urlsafe(32)
+        challenge = (
+            base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest())
+            .decode("ascii")
+            .rstrip("=")
+        )
+        auth_params = {
+            "client_id": client_id,
+            "redirect_uri": "http://127.0.0.1:4321/cb",
+            "response_type": "code",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "scope": "vision keyboard",
+            "state": "dash-state-42",
+        }
+        async with session.get(
+            f"{base_url}/oauth/authorize", params=auth_params, allow_redirects=False
+        ) as auth_resp:
+            assert auth_resp.status == 302
+            loc = auth_resp.headers["Location"]
+            assert "req_id=" in loc
+            assert "poll_token=" in loc
+            assert "user_code=PIKVM-" in loc
+            req_id = loc.split("req_id=")[1].split("&")[0]
+            poll_token = loc.split("poll_token=")[1].split("&")[0]
+
+        # 5. Poll /oauth/authorize/status/{req_id} while pending
+        async with session.get(
+            f"{base_url}/oauth/authorize/status/{req_id}",
+            params={"poll_token": poll_token},
+        ) as poll_resp:
+            assert poll_resp.status == 200
+            poll_data = await poll_resp.json()
+            assert poll_data["status"] == "pending"
+            assert poll_data["user_code"].startswith("PIKVM-")
+            assert poll_data["redirect_url"] is None
+
+        # 6. Admin approves request directly in AuthStore (simulating Admin Console click)
+        auth_code = auth.approve_oauth_request(
+            req_id, approved_scopes=["vision", "keyboard"], ttl_sec=3600
+        )
+        assert auth_code.startswith("code_")
+
+        # 7. Next poll returns status="approved" and redirect_url with code + state
+        async with session.get(
+            f"{base_url}/oauth/authorize/status/{req_id}",
+            params={"poll_token": poll_token},
+        ) as poll_resp2:
+            assert poll_resp2.status == 200
+            poll_data2 = await poll_resp2.json()
+            assert poll_data2["status"] == "approved"
+            assert f"code={auth_code}" in poll_data2["redirect_url"]
+            assert "state=dash-state-42" in poll_data2["redirect_url"]
+
+        # 8. Exchange code at /oauth/token using Basic Auth header for client_id
+        basic_creds = base64.b64encode(f"{client_id}:".encode("utf-8")).decode("ascii")
+        async with session.post(
+            f"{base_url}/oauth/token",
+            data={
+                "grant_type": "authorization_code",
+                "code": auth_code,
+                "code_verifier": verifier,
+                "redirect_uri": "http://127.0.0.1:4321/cb",
+            },
+            headers={"Authorization": f"Basic {basic_creds}"},
+        ) as tok_resp:
+            assert tok_resp.status == 200
+            tok_data = await tok_resp.json()
+            access_token = tok_data["access_token"]
+            refresh_token = tok_data["refresh_token"]
+            assert access_token.startswith("pikvm_mcp_oat_")
+            assert refresh_token.startswith("pikvm_mcp_rt_")
+
+        # 9. Rotate token via grant_type=refresh_token
+        async with session.post(
+            f"{base_url}/oauth/token",
+            data={
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+                "client_id": client_id,
+            },
+        ) as ref_resp:
+            assert ref_resp.status == 200
+            ref_data = await ref_resp.json()
+            new_access = ref_data["access_token"]
+            new_refresh = ref_data["refresh_token"]
+            assert new_access != access_token
+            assert new_refresh != refresh_token
+            rec = auth.verify_token(new_access)
+            assert rec.scopes == ("vision", "keyboard")
+
+
+@pytest.mark.asyncio
 async def test_negative_security_validations(oauth_test_server: dict[str, Any]) -> None:
     """Verify injection blocks on headers, open-redirect defense, CSRF, and 429 rate limit."""
     base_url = oauth_test_server["base_url"]

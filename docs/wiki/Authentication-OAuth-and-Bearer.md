@@ -45,47 +45,36 @@ sequenceDiagram
     McpServer-->>Agent: Access Token (pikvm_mcp_oat_...)
 ```
 
-### Step 1: Administrator Generates Approval Code
+### Step 1: Interactive Click-to-Approve (Dash-Style PKCE Flow)
+When an MCP client (such as OpenAI Codex, Gemini CLI, Claude Code, or Cursor) initiates an OAuth 2.0 + PKCE connection to `https://<pikvm>/extras/mcp/mcp`:
+1. The client automatically discovers `/.well-known/oauth-protected-resource` and `/.well-known/oauth-authorization-server`, registers via `/oauth/register`, and opens `https://<pikvm>/extras/mcp/oauth/authorize` in the browser.
+2. The request appears immediately in the Admin Console (`https://<pikvm>/extras/mcp/admin/`) under **Pending Agent Access Requests** with a request code (`PIKVM-XXXX-XXXX`).
+3. The administrator selects the desired hardware capability checkboxes and clicks **Approve** (or clicks **Approve & Connect Now** directly on the `/extras/mcp/approve` page if already logged into PiKVM).
+4. The `/extras/mcp/approve` page automatically detects approval via live 1.5-second polling (`/oauth/authorize/status/{req_id}`) and redirects back to the client's callback URL (plus displays a copyable Callback URL box for `--no-browser` CLI sessions).
+
+### Step 2: One-Time Approval Code (Alternative / Headless Flow)
 1. Open the PiKVM MCP Admin Console at `https://<pikvm>/extras/mcp/admin/`.
 2. Select the specific capability scopes required by the agent (e.g. `vision`, `mouse`, `keyboard`, `atx`).
-3. Click **Generate Approval Code**.
+3. Click **Generate OAuth Code**.
 4. The system produces a 12-character Crockford base32 code formatted as XXXX-XXXX-XXXX (e.g. 9S5P-KTBB-G7SG) with a 300-second expiration:
 
 ![One-Time Approval Code](images/wiki-oauth-code.png)
 
-### Step 2: Code Authorization
+### Step 3: Code Authorization
 
 #### Path A: Browser Authorization Flow
-If the agent opened a local callback server (e.g. `http://127.0.0.1:8080/callback`) or redirected the operator:
+If using a one-time approval code at the approval portal:
 1. Navigate to `https://<pikvm>/extras/mcp/approve`.
 2. Enter or paste the 12-character code.
 3. Review the requested client name and granted scopes.
-4. Click **Authorize Agent Access**. The browser redirects back to the agent with the authorization code.
+4. Click **Authorize**. The browser redirects back to the agent with the authorization code.
 
 ![User Approval UI](images/wiki-approve-page.png)
 
-#### Path B: Headless Chat Exchange Flow
-If the agent is running in a headless CLI environment (e.g. Claude Code over SSH or Cursor terminal):
-1. Provide the 12-character code directly to the agent in the chat prompt.
-2. The agent executes a single POST request to `/oauth/token`:
-   ```bash
-   curl -X POST https://<pikvm>/extras/mcp/oauth/token \
-     -H "Content-Type: application/json" \
-     -d '{
-       "grant_type": "urn:pikvm:params:oauth:grant-type:approval_code",
-       "code": "9S5P-KTBB-G7SG",
-       "client_name": "Claude Code Terminal"
-     }'
-   ```
-3. The server responds with the minted access token:
-   ```json
-   {
-     "access_token": "pikvm_mcp_oat_1a2b3c4d5e6f...",
-     "token_type": "Bearer",
-     "expires_in": 86400,
-     "scope": "vision mouse keyboard atx"
-   }
-   ```
+#### Path B: Headless Token Exchange Flow
+If the agent is running in a headless environment without browser redirect access:
+1. Provide the 12-character code directly to the agent.
+2. The agent exchanges the code at `/extras/mcp/oauth/token` using grant type `urn:pikvm:params:oauth:grant-type:approval_code` to receive a scoped `pikvm_mcp_oat_...` access token.
 
 ---
 

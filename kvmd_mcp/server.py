@@ -108,11 +108,12 @@ def build_public_app(
     for alias_prefix in ("/extras/mcp", "/mcp", "/extras/mcp/mcp"):
         for route in base_routes:
             info = route.get_info()
-            route_path = info.get("path")
+            route_path = info.get("path") or info.get("formatter")
             if isinstance(route_path, str) and not route_path.startswith(alias_prefix):
                 alias_path = f"{alias_prefix}{route_path}"
                 is_dup = any(
-                    r.get_info().get("path") == alias_path and r.method == route.method
+                    (r.get_info().get("path") or r.get_info().get("formatter")) == alias_path
+                    and r.method == route.method
                     for r in app.router.routes()
                 )
                 if not is_dup:

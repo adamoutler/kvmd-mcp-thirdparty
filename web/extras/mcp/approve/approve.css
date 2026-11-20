@@ -234,6 +234,113 @@ html, body, body.approve-body {
     background-color: var(--approve-btn-secondary-hover);
 }
 
+.user-code-box {
+    background-color: #1a2430;
+    border: 1px solid #2b4c7e;
+    border-radius: 6px;
+    padding: 14px;
+    margin-bottom: 16px;
+    text-align: center;
+}
+
+.user-code-label {
+    display: block;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 1px;
+    color: var(--approve-text-secondary);
+    margin-bottom: 4px;
+}
+
+.user-code-value {
+    display: block;
+    font-size: 20px;
+    letter-spacing: 2px;
+    color: #63b3ed;
+    margin-bottom: 8px;
+}
+
+.live-wait-row {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    font-size: 13px;
+    color: var(--approve-text-secondary);
+}
+
+.pulse-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background-color: #63b3ed;
+}
+
+.admin-direct-box {
+    background-color: #1c2e24;
+    border: 1px solid #2f6f4e;
+    border-radius: 6px;
+    padding: 14px;
+    margin-bottom: 16px;
+    text-align: center;
+}
+
+.admin-direct-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: #68d391;
+    margin-bottom: 10px;
+}
+
+.admin-direct-actions {
+    display: flex;
+    gap: 10px;
+    justify-content: center;
+}
+
+.btn-success-action {
+    background-color: #2f855a;
+    color: #ffffff;
+    flex: 1;
+}
+
+.btn-success-action:hover:not(:disabled) {
+    background-color: #38a169;
+}
+
+.btn-danger-action {
+    background-color: #742a2a;
+    color: #fc8181;
+    border: 1px solid #9b2c2c;
+}
+
+.btn-danger-action:hover:not(:disabled) {
+    background-color: #9b2c2c;
+    color: #ffffff;
+}
+
+.callback-copy-box {
+    background-color: #1e2a1e;
+    border: 1px solid #2e6b2e;
+    border-radius: 6px;
+    padding: 12px;
+    margin-bottom: 16px;
+}
+
+.callback-copy-row {
+    display: flex;
+    gap: 8px;
+    margin-top: 6px;
+}
+
+.callback-input {
+    font-size: 12px;
+    letter-spacing: 0;
+    text-transform: none;
+    text-align: left;
+    padding: 8px 10px;
+}
+
 .approve-footer {
     text-align: center;
 }

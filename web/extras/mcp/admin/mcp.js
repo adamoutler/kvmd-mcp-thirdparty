@@ -362,7 +362,16 @@ function setupWebSocket() {
           renderAuditLog();
           // Periodically reload tokens if an auth/session event happened
           const cat = (msg.data.category || "").toUpperCase();
-          if (cat.includes("AUTH") || cat.includes("TOKEN") || cat.includes("REVOKE") || cat.includes("APPROVED")) {
+          if (
+            cat.includes("AUTH") ||
+            cat.includes("OAUTH") ||
+            cat.includes("PENDING") ||
+            cat.includes("REQUEST") ||
+            cat.includes("TOKEN") ||
+            cat.includes("REVOKE") ||
+            cat.includes("APPROVED") ||
+            cat.includes("REJECT")
+          ) {
             loadStatus();
           }
         }

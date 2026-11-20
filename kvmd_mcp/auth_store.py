@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Protocol
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import aiohttp
 
@@ -38,6 +38,15 @@ CROCKFORD_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 # Token prefixes
 OAT_PREFIX = "pikvm_mcp_oat_"
 PAT_PREFIX = "pikvm_mcp_pat_"
+RT_PREFIX = "pikvm_mcp_rt_"
+
+
+def _append_query_params(url: str, params: dict[str, str]) -> str:
+    """Safely append query parameters to an existing URL."""
+    parsed = urlparse(url)
+    existing = dict(parse_qsl(parsed.query, keep_blank_values=True))
+    existing.update({k: v for k, v in params.items() if v is not None})
+    return urlunparse(parsed._replace(query=urlencode(existing)))
 
 # Validation patterns
 PKCE_CHALLENGE_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
@@ -242,6 +251,7 @@ class TokenRecord:
     call_count: int = 0
     denied_count: int = 0
     last_hid_call_ts: float = 0.0
+    refresh_token_hash: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize token metadata for persistence (never raw token)."""
@@ -261,6 +271,7 @@ class TokenRecord:
             "call_count": self.call_count,
             "denied_count": self.denied_count,
             "last_hid_call_ts": self.last_hid_call_ts,
+            "refresh_token_hash": self.refresh_token_hash,
         }
 
     @classmethod
@@ -282,6 +293,7 @@ class TokenRecord:
             call_count=int(d.get("call_count", 0)),
             denied_count=int(d.get("denied_count", 0)),
             last_hid_call_ts=float(d.get("last_hid_call_ts", 0.0)),
+            refresh_token_hash=str(d.get("refresh_token_hash", "")),
         )
 
 
@@ -373,8 +385,27 @@ class ClientRecord:
     redirect_uris: tuple[str, ...]
     created_at: str
 
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize client registration record."""
+        return {
+            "client_id": self.client_id,
+            "client_name": self.client_name,
+            "redirect_uris": list(self.redirect_uris),
+            "created_at": self.created_at,
+        }
 
-@dataclass(frozen=True)
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> ClientRecord:
+        """Deserialize client registration record."""
+        return cls(
+            client_id=str(d["client_id"]),
+            client_name=str(d.get("client_name", d["client_id"])),
+            redirect_uris=tuple(str(u) for u in d.get("redirect_uris", ())),
+            created_at=str(d.get("created_at", "")),
+        )
+
+
+@dataclass
 class OAuthRequestRecord:
     """Pending OAuth authorization request awaiting approval."""
 
@@ -386,6 +417,14 @@ class OAuthRequestRecord:
     requested_scopes: tuple[str, ...]
     state: str
     expires_at: float
+    client_name: str = ""
+    user_code: str = ""
+    poll_token: str = ""
+    status: str = "pending"  # "pending" | "approved" | "denied"
+    redirect_url: str = ""
+    auth_code: str = ""
+    created_at: float = 0.0
+    remote_ip: str = ""
 
 
 @dataclass(frozen=True)
@@ -448,6 +487,7 @@ class AuthStore:
         self._oauth_requests: dict[str, OAuthRequestRecord] = {}
         self._auth_codes: dict[str, AuthCodeRecord] = {}
         self._pending_requests: OrderedDict[str, PendingDeviceRequest] = OrderedDict()  # max 32
+        self._last_issued_refresh_tokens: dict[str, str] = {}
 
         # Rate limiter
         self._rate_limiter = TokenBucketLimiter(max_keys=4096)
@@ -487,6 +527,15 @@ class AuthStore:
                     except Exception:
                         continue
 
+            raw_clients = data.get("clients", {})
+            if isinstance(raw_clients, dict):
+                for cl_dict in raw_clients.values():
+                    try:
+                        cl_rec = ClientRecord.from_dict(cl_dict)
+                        self._clients[cl_rec.client_id] = cl_rec
+                    except Exception:
+                        continue
+
             # Load tombstones (retained for 24 hours)
             cutoff_24h = now - 86400.0
             raw_tombstones = data.get("revoked_tombstones", {})
@@ -511,6 +560,7 @@ class AuthStore:
                 for h, c in self._approval_codes.items()
                 if c.expires_at > now
             },
+            "clients": {cid: cl.to_dict() for cid, cl in self._clients.items()},
         }
         await self.storage.save(data)
 
@@ -871,6 +921,12 @@ class AuthStore:
         while len(self._clients) > 128:
             self._clients.popitem(last=False)
 
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(self._flush_storage())
+        except RuntimeError:
+            pass
+
         return client
 
     def _validate_redirect_uri(self, uri: str) -> None:
@@ -913,6 +969,7 @@ class AuthStore:
         code_challenge_method: str,
         scopes: Iterable[str],
         state: str = "",
+        remote_ip: str = "",
     ) -> OAuthRequestRecord:
         """Create OAuth 2.1 authorization request with mandatory PKCE S256."""
         if code_challenge_method != "S256":
@@ -961,6 +1018,9 @@ class AuthStore:
 
         valid_scopes = validate_scopes(expand_scopes(scopes))
         req_id = secrets.token_urlsafe(16)
+        user_code = f"PIKVM-{secrets.token_hex(2).upper()}-{secrets.token_hex(2).upper()}"
+        poll_token = secrets.token_urlsafe(24)
+        now = time.time()
         record = OAuthRequestRecord(
             req_id=req_id,
             client_id=client_id,
@@ -969,13 +1029,19 @@ class AuthStore:
             code_challenge_method=code_challenge_method,
             requested_scopes=valid_scopes,
             state=state,
-            expires_at=time.time() + 300.0,
+            expires_at=now + 300.0,
+            client_name=client.client_name,
+            user_code=user_code,
+            poll_token=poll_token,
+            status="pending",
+            created_at=now,
+            remote_ip=remote_ip or "OAuth 2.0 PKCE",
         )
         self._oauth_requests[req_id] = record
         return record
 
     def get_oauth_request(self, req_id: str) -> OAuthRequestRecord | None:
-        """Get pending OAuth request if not expired."""
+        """Get OAuth request if not expired."""
         req = self._oauth_requests.get(req_id)
         if req is not None and time.time() < req.expires_at:
             return req
@@ -993,13 +1059,19 @@ class AuthStore:
     ) -> str:
         """Approve OAuth request and issue single-use authorization code (TTL <= 120s)."""
         now = time.time()
-        req = self._oauth_requests.pop(req_id, None)
+        req = self._oauth_requests.get(req_id)
         if req is None or now >= req.expires_at:
+            raise UnauthorizedError(reason="invalid_request")
+
+        if req.status == "approved" and req.auth_code:
+            return req.auth_code
+
+        if req.status != "pending":
             raise UnauthorizedError(reason="invalid_request")
 
         # Admin selection overrides / bounds requested scopes
         valid_approved = validate_scopes(expand_scopes(approved_scopes))
-        auth_code = secrets.token_urlsafe(32)
+        auth_code = f"code_{secrets.token_urlsafe(32)}"
         record = AuthCodeRecord(
             code=auth_code,
             client_id=req.client_id,
@@ -1010,7 +1082,34 @@ class AuthStore:
             expires_at=now + 120.0,
         )
         self._auth_codes[auth_code] = record
+        req.status = "approved"
+        req.auth_code = auth_code
+        params: dict[str, str] = {"code": auth_code}
+        if req.state:
+            params["state"] = req.state
+        req.redirect_url = _append_query_params(req.redirect_uri, params)
         return auth_code
+
+    def deny_oauth_request(self, req_id: str) -> bool:
+        """Deny/reject a pending OAuth authorization request (Dash parity)."""
+        now = time.time()
+        req = self._oauth_requests.get(req_id)
+        if req is None or now >= req.expires_at or req.status != "pending":
+            return False
+
+        req.status = "denied"
+        params: dict[str, str] = {
+            "error": "access_denied",
+            "error_description": "The connection request was disapproved by the administrator.",
+        }
+        if req.state:
+            params["state"] = req.state
+        req.redirect_url = _append_query_params(req.redirect_uri, params)
+        return True
+
+    def pop_last_refresh_token(self, access_token: str) -> str:
+        """Retrieve and clear the newly minted refresh token for an access token."""
+        return self._last_issued_refresh_tokens.pop(access_token, "")
 
     async def exchange_oauth_code(
         self,
@@ -1026,8 +1125,10 @@ class AuthStore:
         if record is None or now >= record.expires_at:
             raise UnauthorizedError(reason="invalid_grant")
 
-        # 2. Verify client and redirect_uri match
-        if record.client_id != client_id or record.redirect_uri != redirect_uri:
+        # 2. Verify client and redirect_uri match (allow empty redirect_uri if unambiguous)
+        if client_id and record.client_id != client_id:
+            raise UnauthorizedError(reason="invalid_grant")
+        if redirect_uri and record.redirect_uri != redirect_uri:
             raise UnauthorizedError(reason="invalid_grant")
 
         # 3. Validate code_verifier format
@@ -1041,16 +1142,20 @@ class AuthStore:
         if not hmac.compare_digest(computed_challenge, record.code_challenge):
             raise UnauthorizedError(reason="invalid_grant")
 
-        # 5. Mint scoped oat token
+        # 5. Mint scoped oat token and refresh token
         raw_token = f"{OAT_PREFIX}{secrets.token_urlsafe(32)}"
         token_hash = hashlib.sha256(raw_token.encode("ascii")).hexdigest()
         token_id = token_hash[:12]
         token_prefix = raw_token[:18] + "..."
+
+        raw_refresh = f"{RT_PREFIX}{secrets.token_urlsafe(32)}"
+        refresh_hash = hashlib.sha256(raw_refresh.encode("ascii")).hexdigest()
+
         now_iso = datetime.now(timezone.utc).isoformat()
         expires_at = (now + record.ttl_sec) if record.ttl_sec > 0 else 0.0
 
-        client_rec = self._clients.get(client_id)
-        label = client_rec.client_name if client_rec else client_id
+        client_rec = self._clients.get(record.client_id)
+        label = client_rec.client_name if client_rec else record.client_id
 
         token_rec = TokenRecord(
             token_hash=token_hash,
@@ -1058,25 +1163,96 @@ class AuthStore:
             token_prefix=token_prefix,
             kind="oauth",
             label=label,
-            client_id=client_id,
+            client_id=record.client_id,
             scopes=record.scopes,
             created_at=now_iso,
             expires_at=expires_at,
+            refresh_token_hash=refresh_hash,
         )
 
         async with self._lock:
             self._tokens[token_hash] = token_rec
+            self._last_issued_refresh_tokens[raw_token] = raw_refresh
             await self._flush_storage()
 
         self.audit.publish(
             severity="info",
             category="OAUTH_TOKEN_ISSUED",
-            message=f"OAuth token issued to client {client_id}",
+            message=f"OAuth token issued to client {record.client_id}",
             token_id=token_id,
             client_label=label,
             detail={"token_id": token_id, "scopes": list(record.scopes)},
         )
         return raw_token
+
+    async def rotate_refresh_token(
+        self,
+        raw_refresh_token: str,
+        ttl_sec: int | None = None,
+    ) -> tuple[str, str, TokenRecord]:
+        """Rotate an active refresh token, issuing a new access_token and refresh_token."""
+        clean_rt = raw_refresh_token.strip()
+        if not clean_rt or not clean_rt.startswith(RT_PREFIX):
+            raise UnauthorizedError(reason="invalid_grant")
+
+        rt_hash = hashlib.sha256(clean_rt.encode("ascii")).hexdigest()
+        now = time.time()
+        effective_ttl = ttl_sec if ttl_sec is not None else self.config.default_token_ttl_sec
+
+        async with self._lock:
+            old_hash: str | None = None
+            old_rec: TokenRecord | None = None
+            for h, rec in self._tokens.items():
+                if rec.refresh_token_hash and hmac.compare_digest(rec.refresh_token_hash, rt_hash):
+                    old_hash = h
+                    old_rec = rec
+                    break
+
+            if old_hash is None or old_rec is None:
+                raise UnauthorizedError(reason="invalid_grant")
+
+            # Remove old token record and mint rotated token + refresh token
+            del self._tokens[old_hash]
+
+            new_token = f"{OAT_PREFIX}{secrets.token_urlsafe(32)}"
+            new_hash = hashlib.sha256(new_token.encode("ascii")).hexdigest()
+            new_id = new_hash[:12]
+            new_prefix = new_token[:18] + "..."
+
+            new_refresh = f"{RT_PREFIX}{secrets.token_urlsafe(32)}"
+            new_rt_hash = hashlib.sha256(new_refresh.encode("ascii")).hexdigest()
+
+            now_iso = datetime.now(timezone.utc).isoformat()
+            expires_at = (now + effective_ttl) if effective_ttl > 0 else 0.0
+
+            new_rec = TokenRecord(
+                token_hash=new_hash,
+                token_id=new_id,
+                token_prefix=new_prefix,
+                kind="oauth",
+                label=old_rec.label,
+                client_id=old_rec.client_id,
+                scopes=old_rec.scopes,
+                created_at=now_iso,
+                expires_at=expires_at,
+                last_seen_at=now_iso,
+                last_ip=old_rec.last_ip,
+                call_count=old_rec.call_count,
+                denied_count=old_rec.denied_count,
+                refresh_token_hash=new_rt_hash,
+            )
+            self._tokens[new_hash] = new_rec
+            await self._flush_storage()
+
+        self.audit.publish(
+            severity="info",
+            category="OAUTH_TOKEN_REFRESHED",
+            message=f"OAuth token refreshed for client {new_rec.client_id}",
+            token_id=new_rec.token_id,
+            client_label=new_rec.label,
+            detail={"token_id": new_rec.token_id, "scopes": list(new_rec.scopes)},
+        )
+        return new_token, new_refresh, new_rec
 
     # -------------------------------------------------------------------------
     # Pending Device / Agent-Initiated Requests

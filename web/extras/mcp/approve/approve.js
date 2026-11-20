@@ -39,15 +39,39 @@ function hideStatus() {
     banner.className = "status-banner status-hidden";
 }
 
+function revealCallbackUrl(redirectUrl) {
+    const box = document.getElementById("callback-copy-box");
+    const input = document.getElementById("callback-url-input");
+    const btn = document.getElementById("btn-copy-callback");
+    if (!box || !input) return;
+    input.value = redirectUrl;
+    box.classList.remove("status-hidden");
+    if (btn) {
+        btn.onclick = async () => {
+            try {
+                await navigator.clipboard.writeText(redirectUrl);
+                btn.textContent = "Copied!";
+            } catch {
+                input.select();
+                document.execCommand("copy");
+                btn.textContent = "Copied!";
+            }
+        };
+    }
+}
+
 document.addEventListener("DOMContentLoaded", () => {
     const basePath = getBasePath();
     const params = new URLSearchParams(window.location.search);
 
     const reqId = params.get("req_id") || "";
+    const pollToken = params.get("poll_token") || "";
+    const userCode = params.get("user_code") || "";
     const pendingId = params.get("pending") || params.get("pending_id") || "";
-    const clientName = params.get("client_name") || params.get("client_id") || "AI Coding Agent";
+    const clientId = params.get("client_id") || "";
+    const clientName = params.get("client_name") || clientId || "AI Coding Agent";
     const redirectUri = params.get("redirect_uri") || "Direct Local Connection";
-    const scopes = params.get("scope") || "All Hardware Capabilities";
+    const scopes = params.get("scope") || params.get("requested_scopes") || "All Hardware Capabilities";
 
     // Update UI strictly with textContent to neutralize XSS
     const clientEl = document.getElementById("client-name");
@@ -64,6 +88,130 @@ document.addEventListener("DOMContentLoaded", () => {
 
     const llmsLink = document.getElementById("link-llms");
     if (llmsLink) llmsLink.href = `${basePath}/llms.txt`;
+
+    const userCodeCard = document.getElementById("user-code-card");
+    const userCodeDisplay = document.getElementById("user-code-display");
+    const liveWaitText = document.getElementById("live-wait-text");
+
+    if (userCode && userCodeCard && userCodeDisplay) {
+        userCodeDisplay.textContent = userCode;
+        userCodeCard.classList.remove("status-hidden");
+    }
+
+    // Dash-style live status polling + optional 1-click admin approval when reqId is present
+    let pollInterval = null;
+
+    function handleApprovedRedirect(targetRedirect) {
+        if (pollInterval) {
+            clearInterval(pollInterval);
+            pollInterval = null;
+        }
+        if (liveWaitText) {
+            liveWaitText.textContent = "Approved! Redirecting back to client...";
+        }
+        showStatus("Authorization granted! Redirecting back to agent...", false);
+        revealCallbackUrl(targetRedirect);
+        setTimeout(() => {
+            window.location.href = targetRedirect;
+        }, 700);
+    }
+
+    if (reqId) {
+        // 1. Start polling /oauth/authorize/status/{req_id} every 1.5s (only if pollToken or userCode came from live flow)
+        const statusUrl = `${basePath}/oauth/authorize/status/${encodeURIComponent(reqId)}${pollToken ? `?poll_token=${encodeURIComponent(pollToken)}` : ""}`;
+        const pollOnce = async () => {
+            try {
+                const resp = await fetch(statusUrl, { cache: "no-store" });
+                if (!resp.ok) return;
+                const data = await resp.json();
+                if (data.user_code && userCodeCard && userCodeDisplay) {
+                    userCodeDisplay.textContent = data.user_code;
+                    userCodeCard.classList.remove("status-hidden");
+                }
+                if (data.status === "approved" && data.redirect_url) {
+                    handleApprovedRedirect(data.redirect_url);
+                } else if (data.status === "denied") {
+                    if (pollInterval) clearInterval(pollInterval);
+                    if (liveWaitText) liveWaitText.textContent = "Connection request disapproved.";
+                    showStatus("Connection request was disapproved by the administrator.", true);
+                    if (data.redirect_url) {
+                        setTimeout(() => {
+                            window.location.href = data.redirect_url;
+                        }, 1500);
+                    }
+                } else if (data.status === "expired") {
+                    if (pollInterval) clearInterval(pollInterval);
+                    if (liveWaitText) liveWaitText.textContent = "Authorization request expired.";
+                    showStatus("Authorization request expired. Please restart login from your agent.", true);
+                }
+            } catch {
+                // Ignore transient poll errors
+            }
+        };
+
+        if (pollToken || userCode) {
+            pollOnce();
+            pollInterval = setInterval(pollOnce, 1500);
+
+            // 2. Check if current browser already has an active PiKVM Admin session for 1-click Approve
+            const adminApiPrefix = `${basePath}/admin/api`;
+            fetch(`${adminApiPrefix}/status`, { cache: "no-store" })
+                .then((r) => (r.ok ? r.json() : null))
+                .then((adminData) => {
+                    if (!adminData || !adminData.ok) return;
+                    const directBox = document.getElementById("admin-direct-box");
+                    const btnDirectApprove = document.getElementById("btn-direct-approve");
+                    const btnDirectDeny = document.getElementById("btn-direct-deny");
+                    if (!directBox) return;
+                    directBox.classList.remove("status-hidden");
+
+                    if (btnDirectApprove) {
+                        btnDirectApprove.addEventListener("click", async () => {
+                            btnDirectApprove.disabled = true;
+                            try {
+                                const res = await fetch(`${adminApiPrefix}/requests/${encodeURIComponent(reqId)}/approve`, {
+                                    method: "POST",
+                                    headers: {
+                                        "Content-Type": "application/json",
+                                        "X-KVMD-MCP": "1"
+                                    },
+                                    body: JSON.stringify({})
+                                });
+                                const json = await res.json().catch(() => ({}));
+                                if (res.ok && json.ok && json.result && json.result.redirect_url) {
+                                    handleApprovedRedirect(json.result.redirect_url);
+                                } else {
+                                    pollOnce();
+                                }
+                            } catch (err) {
+                                showStatus(`Direct approve error: ${err.message}`, true);
+                                btnDirectApprove.disabled = false;
+                            }
+                        });
+                    }
+
+                    if (btnDirectDeny) {
+                        btnDirectDeny.addEventListener("click", async () => {
+                            btnDirectDeny.disabled = true;
+                            try {
+                                await fetch(`${adminApiPrefix}/requests/${encodeURIComponent(reqId)}/reject`, {
+                                    method: "POST",
+                                    headers: {
+                                        "Content-Type": "application/json",
+                                        "X-KVMD-MCP": "1"
+                                    },
+                                    body: JSON.stringify({})
+                                });
+                                pollOnce();
+                            } catch {
+                                btnDirectDeny.disabled = false;
+                            }
+                        });
+                    }
+                })
+                .catch(() => {});
+        }
+    }
 
     const codeInput = document.getElementById("approval-code");
     const prefillCode = params.get("approval_code") || params.get("code") || "";
@@ -123,10 +271,7 @@ document.addEventListener("DOMContentLoaded", () => {
                 }
 
                 if (data.result && data.result.redirect_to) {
-                    showStatus("Authorization granted! Redirecting back to agent...", false);
-                    setTimeout(() => {
-                        window.location.href = data.result.redirect_to;
-                    }, 800);
+                    handleApprovedRedirect(data.result.redirect_to);
                 } else if (data.result && data.result.approved_pending) {
                     showStatus("Device authorization complete! You may close this window.", false);
                     if (codeInput) codeInput.value = "";

@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import base64
+import hmac
 import re
 import time
 from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlencode
 
 from aiohttp import web
 
@@ -113,14 +117,21 @@ def register_oauth_routes(
             "revocation_endpoint": f"{prefix}/oauth/revoke",
             "device_authorization_endpoint": f"{prefix}/oauth/device",
             "response_types_supported": ["code"],
+            "response_modes_supported": ["query"],
             "grant_types_supported": [
                 "authorization_code",
+                "refresh_token",
                 "urn:ietf:params:oauth:grant-type:device_code",
                 "urn:pikvm:params:oauth:grant-type:approval_code",
             ],
             "code_challenge_methods_supported": ["S256"],
             "scopes_supported": list(ALL_SCOPES),
-            "token_endpoint_auth_methods_supported": ["none"],
+            "token_endpoint_auth_methods_supported": [
+                "none",
+                "client_secret_post",
+                "client_secret_basic",
+            ],
+            "client_id_metadata_document_supported": True,
         }
         return web.json_response(data, headers={"Cache-Control": "no-store"})
 
@@ -130,12 +141,14 @@ def register_oauth_routes(
         data = {
             "resource": prefix,
             "authorization_servers": [prefix],
+            "bearer_methods_supported": ["header"],
             "scopes_supported": list(ALL_SCOPES),
+            "resource_documentation": f"{prefix}/llms.txt",
         }
         return web.json_response(data, headers={"Cache-Control": "no-store"})
 
     # -------------------------------------------------------------------------
-    # OAuth 2.1 Dynamic Client Registration (RFC 7591)
+    # OAuth 2.1 Dynamic Client Registration (RFC 7591) & Client Info
     # -------------------------------------------------------------------------
 
     async def handle_oauth_register(request: web.Request) -> web.Response:
@@ -147,7 +160,7 @@ def register_oauth_routes(
                 status=400,
             )
 
-        client_name = str(body.get("client_name", "")).strip()
+        client_name = str(body.get("client_name", "")).strip() or "AI Agent"
         redirect_uris = body.get("redirect_uris", [])
         if not isinstance(redirect_uris, list):
             return web.json_response(
@@ -171,40 +184,51 @@ def register_oauth_routes(
                 "client_id": client.client_id,
                 "client_name": client.client_name,
                 "redirect_uris": list(client.redirect_uris),
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
                 "token_endpoint_auth_method": "none",
+                "client_id_issued_at": int(time.time()),
             },
             status=201,
         )
 
+    async def handle_get_oauth_client(request: web.Request) -> web.Response:
+        client_id = request.match_info.get("client_id", "").strip()
+        client = auth.get_client(client_id)
+        client_name = client.client_name if client is not None else (client_id or "Unknown Client")
+        return web.json_response(
+            {"client_id": client_id, "client_name": client_name},
+            headers={"Cache-Control": "no-store"},
+        )
+
     # -------------------------------------------------------------------------
-    # OAuth 2.1 Authorization & Code Approval UI
+    # OAuth 2.1 Authorization, Live Polling Status & Code Approval UI
     # -------------------------------------------------------------------------
 
     async def handle_oauth_authorize(request: web.Request) -> web.Response:
         origin, base_path = resolve_public_origin_and_base(request)
-        q = request.query
+        remote_ip = request.remote or "127.0.0.1"
 
-        client_id = q.get("client_id", "").strip()
-        redirect_uri = q.get("redirect_uri", "").strip()
-        response_type = q.get("response_type", "").strip()
-        code_challenge = q.get("code_challenge", "").strip()
-        code_challenge_method = q.get("code_challenge_method", "").strip()
-        scopes = [s for s in q.get("scope", "").split() if s]
-        state = q.get("state", "").strip()
+        if request.method == "POST":
+            try:
+                if request.content_type == "application/json":
+                    params_src: dict[str, Any] = await request.json()
+                else:
+                    params_src = dict(await request.post())
+            except Exception:
+                params_src = dict(request.query)
+        else:
+            params_src = dict(request.query)
 
-        # Direct 400 Bad Request if client or redirect_uri invalid (never open-redirect!)
-        client = auth.get_client(client_id)
-        if client is None:
-            return web.json_response(
-                {"error": "unauthorized_client", "error_description": "Unknown client_id"},
-                status=400,
-            )
-
-        if not redirect_uri or redirect_uri not in client.redirect_uris:
-            return web.json_response(
-                {"error": "invalid_request", "error_description": "Unregistered redirect_uri"},
-                status=400,
-            )
+        client_id = str(params_src.get("client_id", "")).strip()
+        redirect_uri = str(params_src.get("redirect_uri", "")).strip()
+        response_type = str(params_src.get("response_type", "code")).strip() or "code"
+        code_challenge = str(params_src.get("code_challenge", "")).strip()
+        code_challenge_method = (
+            str(params_src.get("code_challenge_method", "S256")).strip() or "S256"
+        )
+        scopes = [s for s in str(params_src.get("scope", "")).split() if s]
+        state = str(params_src.get("state", "")).strip()
 
         if response_type != "code":
             return web.json_response(
@@ -212,6 +236,18 @@ def register_oauth_routes(
                     "error": "unsupported_response_type",
                     "error_description": "response_type must be code",
                 },
+                status=400,
+            )
+
+        if not client_id:
+            return web.json_response(
+                {"error": "unauthorized_client", "error_description": "Missing client_id"},
+                status=400,
+            )
+
+        if not redirect_uri:
+            return web.json_response(
+                {"error": "invalid_request", "error_description": "Missing redirect_uri"},
                 status=400,
             )
 
@@ -223,27 +259,100 @@ def register_oauth_routes(
                 code_challenge_method=code_challenge_method,
                 scopes=scopes or ALL_SCOPES,
                 state=state,
+                remote_ip=remote_ip,
             )
         except ValidationError as e:
+            err_code = "unauthorized_client" if e.field == "client_id" else "invalid_request"
             return web.json_response(
-                {"error": "invalid_request", "error_description": e.message},
+                {"error": err_code, "error_description": e.message},
                 status=400,
             )
+
+        client = auth.get_client(client_id)
+        client_name = client.client_name if client else client_id
 
         audit.publish(
             severity="info",
             category="OAUTH_PENDING",
-            message=f"OAuth authorization requested by client {client.client_name}",
-            client_label=client.client_name,
-            detail={"req_id": req.req_id, "scopes": list(req.requested_scopes)},
+            message=f"OAuth authorization requested by client {client_name} ({req.user_code})",
+            client_label=client_name,
+            remote_ip=remote_ip,
+            detail={
+                "req_id": req.req_id,
+                "user_code": req.user_code,
+                "scopes": list(req.requested_scopes),
+            },
         )
 
-        # Redirect user to approval page
-        redirect_url = (
-            f"{base_path}/approve?req_id={req.req_id}&client_name={client.client_name}"
-            f"&redirect_uri={redirect_uri}&scope={'+'.join(req.requested_scopes)}"
+        if request.method == "POST":
+            return web.json_response(
+                {
+                    "id": req.req_id,
+                    "req_id": req.req_id,
+                    "request_id": req.req_id,
+                    "poll_token": req.poll_token,
+                    "user_code": req.user_code,
+                    "status": req.status,
+                    "expires_at": int(req.expires_at),
+                    "expires_in": max(0, int(req.expires_at - time.time())),
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+
+        # Redirect user to approval page with Dash-compatible polling parameters
+        q_str = urlencode(
+            {
+                "req_id": req.req_id,
+                "poll_token": req.poll_token,
+                "user_code": req.user_code,
+                "client_id": client_id,
+                "client_name": client_name,
+                "redirect_uri": redirect_uri,
+                "scope": " ".join(req.requested_scopes),
+                "state": state,
+            }
         )
+        redirect_url = f"{base_path}/approve?{q_str}"
         raise web.HTTPFound(redirect_url)
+
+    async def handle_oauth_authorize_status(request: web.Request) -> web.Response:
+        req_id = request.match_info.get("req_id", "").strip()
+        poll_token = request.query.get("poll_token", "").strip()
+
+        req = getattr(auth, "_oauth_requests", {}).get(req_id)
+        if req is None:
+            return web.json_response(
+                {"error": "not_found", "error_description": "OAuth request not found"},
+                status=404,
+            )
+
+        if req.poll_token and poll_token and not hmac.compare_digest(req.poll_token, poll_token):
+            return web.json_response(
+                {"error": "access_denied", "error_description": "Invalid poll_token"},
+                status=403,
+            )
+
+        now = time.time()
+        if now >= req.expires_at and req.status == "pending":
+            return web.json_response(
+                {
+                    "status": "expired",
+                    "user_code": req.user_code,
+                    "remaining_seconds": 0,
+                    "redirect_url": None,
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+
+        return web.json_response(
+            {
+                "status": req.status,
+                "user_code": req.user_code,
+                "remaining_seconds": max(0, int(req.expires_at - now)),
+                "redirect_url": req.redirect_url if req.status in ("approved", "denied") else None,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
 
     async def handle_serve_approve_html(request: web.Request) -> web.Response:
         index_file = root_dir / "approve" / "index.html"
@@ -344,12 +453,10 @@ def register_oauth_routes(
                     status=400,
                 )
 
-            auth_code = auth.approve_oauth_request(
+            auth.approve_oauth_request(
                 req_id, approved_scopes=scopes, ttl_sec=ttl_sec
             )
-            redirect_to = f"{req.redirect_uri}?code={auth_code}"
-            if req.state:
-                redirect_to += f"&state={req.state}"
+            redirect_to = req.redirect_url
             return web.json_response({"ok": True, "result": {"redirect_to": redirect_to}})
 
         # Case 2: Agent device request
@@ -451,11 +558,23 @@ def register_oauth_routes(
         grant_type = str(body.get("grant_type", "")).strip()
         headers = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 
+        client_id = str(body.get("client_id", "")).strip()
+        if not client_id:
+            auth_header = request.headers.get("Authorization", "")
+            if auth_header.startswith("Basic "):
+                try:
+                    b64_part = auth_header[6:].strip()
+                    b64_part += "=" * ((4 - len(b64_part) % 4) % 4)
+                    decoded = base64.b64decode(b64_part).decode("utf-8")
+                    if ":" in decoded:
+                        client_id = unquote(decoded.split(":", 1)[0])
+                except Exception:
+                    pass
+
         # 1. Authorization Code with PKCE S256
         if grant_type == "authorization_code":
             code = str(body.get("code", "")).strip()
             code_verifier = str(body.get("code_verifier", "")).strip()
-            client_id = str(body.get("client_id", "")).strip()
             redirect_uri = str(body.get("redirect_uri", "")).strip()
 
             try:
@@ -476,6 +595,37 @@ def register_oauth_routes(
                 )
 
             token_rec = auth.verify_token(access_token)
+            refresh_token = auth.pop_last_refresh_token(access_token)
+            expires_in = (
+                int(token_rec.expires_at - time.time())
+                if token_rec.expires_at > 0
+                else 86400
+            )
+            resp_data: dict[str, Any] = {
+                "access_token": access_token,
+                "token_type": "Bearer",
+                "expires_in": expires_in,
+                "scope": " ".join(token_rec.scopes),
+            }
+            if refresh_token:
+                resp_data["refresh_token"] = refresh_token
+            return web.json_response(resp_data, headers=headers)
+
+        # 1b. Refresh Token Rotation (Dash Parity)
+        if grant_type == "refresh_token":
+            raw_refresh = str(body.get("refresh_token", "")).strip()
+            try:
+                new_access, new_refresh, token_rec = await auth.rotate_refresh_token(raw_refresh)
+            except UnauthorizedError:
+                return web.json_response(
+                    {
+                        "error": "invalid_grant",
+                        "error_description": "Invalid or expired refresh_token",
+                    },
+                    status=400,
+                    headers=headers,
+                )
+
             expires_in = (
                 int(token_rec.expires_at - time.time())
                 if token_rec.expires_at > 0
@@ -483,9 +633,10 @@ def register_oauth_routes(
             )
             return web.json_response(
                 {
-                    "access_token": access_token,
+                    "access_token": new_access,
                     "token_type": "Bearer",
                     "expires_in": expires_in,
+                    "refresh_token": new_refresh,
                     "scope": " ".join(token_rec.scopes),
                 },
                 headers=headers,
@@ -653,15 +804,30 @@ def register_oauth_routes(
     # Route Attachments
     # -------------------------------------------------------------------------
 
-    # Discovery routes
+    # Discovery routes (GET and HEAD across root and subpath variations, matching Dash)
     app.router.add_get("/llms.txt", handle_llms_txt)
-    app.router.add_get("/.well-known/oauth-authorization-server", handle_oauth_authorization_server)
-    app.router.add_get("/.well-known/openid-configuration", handle_oauth_authorization_server)
-    app.router.add_get("/.well-known/oauth-protected-resource", handle_oauth_protected_resource)
+    for wk_path in (
+        "/.well-known/oauth-authorization-server",
+        "/.well-known/oauth-authorization-server/{subpath:.*}",
+        "/.well-known/openid-configuration",
+        "/.well-known/openid-configuration/{subpath:.*}",
+    ):
+        app.router.add_route("GET", wk_path, handle_oauth_authorization_server)
+        app.router.add_route("HEAD", wk_path, handle_oauth_authorization_server)
+
+    for pr_path in (
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-protected-resource/{subpath:.*}",
+    ):
+        app.router.add_route("GET", pr_path, handle_oauth_protected_resource)
+        app.router.add_route("HEAD", pr_path, handle_oauth_protected_resource)
 
     # OAuth API routes
     app.router.add_post("/oauth/register", handle_oauth_register)
+    app.router.add_get("/oauth/clients/{client_id}", handle_get_oauth_client)
     app.router.add_get("/oauth/authorize", handle_oauth_authorize)
+    app.router.add_post("/oauth/authorize", handle_oauth_authorize)
+    app.router.add_get("/oauth/authorize/status/{req_id}", handle_oauth_authorize_status)
     app.router.add_post("/oauth/approve", handle_oauth_approve)
     app.router.add_post("/oauth/device", handle_oauth_device)
     app.router.add_post("/oauth/token", handle_oauth_token)

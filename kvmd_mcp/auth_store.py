@@ -927,12 +927,37 @@ class AuthStore:
                 "code_challenge must be 43 base64url characters",
             )
 
+        self._validate_redirect_uri(redirect_uri)
+        parsed_redir = urlparse(redirect_uri)
+        is_loopback_http = parsed_redir.scheme.lower() == "http"
+
         client = self._clients.get(client_id)
         if client is None:
-            raise ValidationError("client_id", f"Unknown client_id: '{client_id}'")
+            if client_id.strip() and is_loopback_http:
+                now_iso = datetime.now(timezone.utc).isoformat()
+                client = ClientRecord(
+                    client_id=client_id.strip(),
+                    client_name=client_id.strip(),
+                    redirect_uris=(redirect_uri,),
+                    created_at=now_iso,
+                )
+                self._clients[client.client_id] = client
+            else:
+                raise ValidationError("client_id", f"Unknown client_id: '{client_id}'")
 
         if redirect_uri not in client.redirect_uris:
-            raise ValidationError("redirect_uri", f"Unregistered redirect_uri: '{redirect_uri}'")
+            if is_loopback_http:
+                client = ClientRecord(
+                    client_id=client.client_id,
+                    client_name=client.client_name,
+                    redirect_uris=(*client.redirect_uris, redirect_uri),
+                    created_at=client.created_at,
+                )
+                self._clients[client.client_id] = client
+            else:
+                raise ValidationError(
+                    "redirect_uri", f"Unregistered redirect_uri: '{redirect_uri}'"
+                )
 
         valid_scopes = validate_scopes(expand_scopes(scopes))
         req_id = secrets.token_urlsafe(16)

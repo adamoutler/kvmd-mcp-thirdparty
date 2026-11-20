@@ -103,18 +103,20 @@ def build_public_app(
         app.router.add_route("POST", path, handle_content_negotiated_root)
         app.router.add_route("DELETE", path, handle_content_negotiated_root)
 
-    # 4. Register /extras/mcp route aliases so both stripped and unstripped requests resolve
-    for route in list(app.router.routes()):
-        info = route.get_info()
-        route_path = info.get("path")
-        if isinstance(route_path, str) and not route_path.startswith("/extras/mcp"):
-            alias_path = f"/extras/mcp{route_path}"
-            is_dup = any(
-                r.get_info().get("path") == alias_path and r.method == route.method
-                for r in app.router.routes()
-            )
-            if not is_dup:
-                app.router.add_route(route.method, alias_path, route.handler)
+    # 4. Register /extras/mcp and /mcp route aliases for stripped/unstripped requests
+    base_routes = list(app.router.routes())
+    for alias_prefix in ("/extras/mcp", "/mcp", "/extras/mcp/mcp"):
+        for route in base_routes:
+            info = route.get_info()
+            route_path = info.get("path")
+            if isinstance(route_path, str) and not route_path.startswith(alias_prefix):
+                alias_path = f"{alias_prefix}{route_path}"
+                is_dup = any(
+                    r.get_info().get("path") == alias_path and r.method == route.method
+                    for r in app.router.routes()
+                )
+                if not is_dup:
+                    app.router.add_route(route.method, alias_path, route.handler)
 
     return app, mcp_handler
 

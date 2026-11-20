@@ -97,6 +97,16 @@ Then give the user these exact instructions:
 - **Or if the user gives you a Static Bearer Token (`pikvm_mcp_pat_...`):**
   Use it directly in the header `Authorization: Bearer pikvm_mcp_pat_...`.
 
+### 1D. Registering in OpenAI Codex CLI (`codex mcp add`) or Claude Code
+Once you have obtained your access token (`pikvm_mcp_oat_...` or `pikvm_mcp_pat_...`) from Step 1A/1C, register it with `--bearer-token-env-var` so you do **not** get blocked by an interactive browser callback prompt:
+```bash
+# Save token to your environment (or ~/.bashrc) and register with --bearer-token-env-var:
+export PIKVM_MCP_TOKEN="pikvm_mcp_oat_..."
+codex mcp remove pikvm 2>/dev/null || true
+codex mcp add pikvm --url "{prefix}/mcp" --bearer-token-env-var PIKVM_MCP_TOKEN
+```
+*(If you instead use `codex mcp add pikvm --url "{prefix}/mcp"` + `codex mcp login pikvm`, all OAuth 2.1 `.well-known` discovery endpoints work at both `{prefix}/.well-known/*` and `{prefix}/mcp/.well-known/*`, and any loopback callback port/path `http://127.0.0.1.../callback/...` is accepted per RFC 8252.)*
+
 ---
 
 ## Step 2: Invoke PiKVM Hardware Tools via MCP (`POST {prefix}/mcp`)

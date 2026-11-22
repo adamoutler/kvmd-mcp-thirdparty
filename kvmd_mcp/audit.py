@@ -17,8 +17,8 @@ def sanitize_audit_text(text: str) -> str:
         return text
     # Replace CRLF with space
     neutralized = text.replace("\r", " ").replace("\n", " ").replace("\t", " ")
-    # HTML escape control characters
-    return html.escape(neutralized)
+    # HTML escape <, >, & (quote=False avoids double-escaping ' and " in JS UI)
+    return html.escape(neutralized, quote=False)
 
 
 @dataclass(frozen=True)

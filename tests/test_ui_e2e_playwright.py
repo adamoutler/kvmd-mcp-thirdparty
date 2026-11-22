@@ -230,6 +230,8 @@ async def test_ui_e2e_playwright_multi_actor_journey(
         await page.click("#btn-unselect-all")
         await page.check("#scope-atx")
         await page.check("#scope-touch")
+        if await page.is_hidden("#code-drawer-content"):
+            await page.click("#btn-toggle-code-drawer")
         await page.click("#btn-gen-code")
         await page.wait_for_selector("#oauth-code-display:not(.hidden)", timeout=3000)
 

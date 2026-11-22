@@ -7,14 +7,14 @@
     <link rel="stylesheet" href="/share/css/vars.css">
     <link rel="stylesheet" href="/share/css/main.css">
     <link rel="stylesheet" href="/share/css/start.css">
-    <link rel="stylesheet" href="approve.css?v=3">
-    <script type="module" src="approve.js?v=3"></script>
+    <link rel="stylesheet" href="approve.css?v=4">
+    <script type="module" src="approve.js?v=4"></script>
 </head>
 <body class="approve-body">
     <main class="approve-container">
         <header class="approve-header">
             <h1 class="approve-title">PiKVM MCP</h1>
-            <p class="approve-subtitle">Agent Capability Authorization</p>
+            <p class="approve-subtitle">OAuth 2.0 + PKCE Agent Authorization</p>
         </header>
 
         <section class="approve-card">
@@ -38,15 +38,15 @@
                 <strong id="user-code-display" class="user-code-value text-mono">PIKVM-XXXX-XXXX</strong>
                 <div id="live-wait-status" class="live-wait-row">
                     <span class="pulse-dot"></span>
-                    <span id="live-wait-text">Waiting for administrator approval...</span>
+                    <span id="live-wait-text">Waiting for administrator approval in PiKVM MCP Admin Console...</span>
                 </div>
             </div>
 
             <div id="admin-direct-box" class="admin-direct-box status-hidden">
                 <div class="admin-direct-title">PiKVM Administrator Session Active</div>
                 <div class="admin-direct-actions">
-                    <button type="button" id="btn-direct-approve" class="btn btn-success-action">Approve &amp; Connect Now</button>
-                    <button type="button" id="btn-direct-deny" class="btn btn-danger-action">Disapprove</button>
+                    <button type="button" id="btn-direct-approve" class="btn btn-success-action">&#10004; Approve &amp; Connect Now</button>
+                    <button type="button" id="btn-direct-deny" class="btn btn-danger-action">&#10008; Disapprove</button>
                 </div>
             </div>
 
@@ -58,9 +58,19 @@
                 </div>
             </div>
 
+            <div id="status-message" class="status-banner status-hidden" role="alert"></div>
+
+            <div class="form-actions">
+                <a href="/extras/mcp/admin/" id="link-admin" class="btn btn-primary">Open PiKVM MCP Admin Console to Approve &rarr;</a>
+            </div>
+
+            <div class="code-fallback-toggle">
+                <button type="button" id="btn-toggle-manual-code" class="btn btn-secondary btn-small">Have a 12-Character One-Time Code? &darr;</button>
+            </div>
+
             <form id="approve-form" class="approve-form" novalidate>
                 <div class="form-group">
-                    <label for="approval-code" class="form-label">Enter One-Time Approval Code:</label>
+                    <label for="approval-code" class="form-label">Enter One-Time Approval Code (Optional Fallback):</label>
                     <input 
                         type="text" 
                         id="approval-code" 
@@ -72,18 +82,15 @@
                         spellcheck="false"
                         required
                     >
-                    <p class="input-hint">Code is 12 characters (A-Z, 0-9) generated in the Admin Console.</p>
+                    <p class="input-hint">Or click Approve directly in the PiKVM MCP Admin Console above.</p>
                 </div>
 
                 <div class="timer-row">
                     <span id="expiry-timer" class="expiry-timer">Authorization window active</span>
                 </div>
 
-                <div id="status-message" class="status-banner status-hidden" role="alert"></div>
-
                 <div class="form-actions">
-                    <button type="submit" id="btn-authorize" class="btn btn-primary">Authorize</button>
-                    <a href="/extras/mcp/admin/" id="link-admin" class="btn btn-secondary">Open PiKVM MCP Plugin to Generate Code</a>
+                    <button type="submit" id="btn-authorize" class="btn btn-secondary">Authorize with Code</button>
                 </div>
             </form>
         </section>

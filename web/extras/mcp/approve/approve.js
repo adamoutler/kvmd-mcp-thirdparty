@@ -228,6 +228,25 @@ document.addEventListener("DOMContentLoaded", () => {
 
     const form = document.getElementById("approve-form");
     const btnAuthorize = document.getElementById("btn-authorize");
+    const btnToggleManualCode = document.getElementById("btn-toggle-manual-code");
+
+    if (btnToggleManualCode && form) {
+        if ((userCode || pollToken) && !prefillCode) {
+            form.classList.add("status-hidden");
+        } else {
+            btnToggleManualCode.classList.add("status-hidden");
+        }
+        btnToggleManualCode.addEventListener("click", () => {
+            const isHidden = form.classList.contains("status-hidden");
+            if (isHidden) {
+                form.classList.remove("status-hidden");
+                btnToggleManualCode.textContent = "Hide 12-Character One-Time Code ↑";
+            } else {
+                form.classList.add("status-hidden");
+                btnToggleManualCode.textContent = "Have a 12-Character One-Time Code? ↓";
+            }
+        });
+    }
 
     if (form) {
         form.addEventListener("submit", async (e) => {

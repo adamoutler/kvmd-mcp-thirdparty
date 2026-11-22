@@ -102,22 +102,33 @@ function updateMatrixState() {
 function renderPendingRequests(requests) {
   const section = document.getElementById("section-pending");
   const container = document.getElementById("pending-requests-list");
+  const badge = document.getElementById("pending-badge");
   if (!section || !container) return;
 
+  renderFloatingOAuthPopups(requests);
+
   if (!requests || requests.length === 0) {
-    section.classList.add("hidden");
-    container.innerHTML = "";
+    if (badge) {
+      badge.textContent = "DASH OAUTH 2.0 + PKCE";
+      badge.className = "badge badge-recommended";
+    }
+    container.innerHTML =
+      '<div class="text-muted text-center empty-log-msg">No pending OAuth connection requests. Start login from your MCP client (e.g. <code>codex mcp login pikvm</code>) to approve it in 1 click.</div>';
     return;
   }
 
-  section.classList.remove("hidden");
+  if (badge) {
+    badge.textContent = `${requests.length} ACTION REQUIRED`;
+    badge.className = "badge badge-danger";
+  }
+
   let html = `
     <table class="data-table">
       <thead>
         <tr>
-          <th>Client Name</th>
+          <th>Client &amp; Request Code</th>
           <th>Requested Scopes</th>
-          <th>Remote IP</th>
+          <th>Source</th>
           <th>Actions</th>
         </tr>
       </thead>
@@ -130,11 +141,11 @@ function renderPendingRequests(requests) {
       <tr>
         <td><strong>${escapeHtml(req.client_name)}</strong></td>
         <td><span class="badge badge-scope">${escapeHtml(scopesList)}</span></td>
-        <td><code>${escapeHtml(req.remote_ip || "local")}</code></td>
+        <td><code>${escapeHtml(req.remote_ip || "OAuth 2.0 PKCE")}</code></td>
         <td>
           <button type="button" class="btn btn-secondary btn-small btn-load-scopes" data-scopes="${escapeHtml(scopesList)}">Load Requested Scopes</button>
-          <button type="button" class="btn btn-primary btn-small btn-approve-request" data-id="${escapeHtml(req.pending_id)}">Approve</button>
-          <button type="button" class="btn btn-danger btn-small btn-reject-request" data-id="${escapeHtml(req.pending_id)}">Reject</button>
+          <button type="button" class="btn btn-primary btn-small btn-approve-request" data-id="${escapeHtml(req.pending_id)}">&#10004; Approve</button>
+          <button type="button" class="btn btn-danger btn-small btn-reject-request" data-id="${escapeHtml(req.pending_id)}">&#10008; Disapprove</button>
         </td>
       </tr>
     `;
@@ -158,12 +169,16 @@ function renderPendingRequests(requests) {
   container.querySelectorAll(".btn-approve-request").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const pendingId = btn.getAttribute("data-id");
+      btn.disabled = true;
+      btn.textContent = "Approving...";
       try {
         const scopes = getSelectedScopes();
         await apiRequest("POST", `/requests/${pendingId}/approve`, { scopes });
         loadStatus();
       } catch (err) {
         alert(`Approve failed: ${err.message}`);
+        btn.disabled = false;
+        btn.textContent = "✔ Approve";
       }
     });
   });
@@ -171,11 +186,91 @@ function renderPendingRequests(requests) {
   container.querySelectorAll(".btn-reject-request").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const pendingId = btn.getAttribute("data-id");
+      btn.disabled = true;
+      btn.textContent = "Disapproving...";
       try {
         await apiRequest("POST", `/requests/${pendingId}/reject`, {});
         loadStatus();
       } catch (err) {
         alert(`Reject failed: ${err.message}`);
+        btn.disabled = false;
+        btn.textContent = "✘ Disapprove";
+      }
+    });
+  });
+}
+
+function renderFloatingOAuthPopups(requests) {
+  let popupContainer = document.getElementById("oauth-popup-container");
+  if (!popupContainer) {
+    popupContainer = document.createElement("div");
+    popupContainer.id = "oauth-popup-container";
+    popupContainer.className = "oauth-popup-container";
+    popupContainer.setAttribute("role", "region");
+    popupContainer.setAttribute("aria-label", "OAuth Approval Notifications");
+    document.body.appendChild(popupContainer);
+  }
+
+  popupContainer.innerHTML = "";
+  if (!Array.isArray(requests) || requests.length === 0) {
+    popupContainer.classList.add("hidden");
+    return;
+  }
+
+  popupContainer.classList.remove("hidden");
+  requests.forEach((req) => {
+    const card = document.createElement("div");
+    card.className = "oauth-popup-card";
+
+    const rem = Math.max(0, Math.ceil((req.expires_at || 0) - Date.now() / 1000));
+    const m = Math.floor(rem / 60);
+    const s = rem % 60;
+    const remStr = m > 0 ? `${m}m ${s}s` : `${s}s`;
+
+    card.innerHTML = `
+      <div class="oauth-popup-header">
+        <strong>&#128272; Incoming OAuth Connection</strong>
+        <span class="oauth-popup-timer">${escapeHtml(remStr)}</span>
+      </div>
+      <div class="oauth-popup-body">
+        <div class="oauth-popup-row">Client: <strong>${escapeHtml(req.client_name)}</strong></div>
+        <div class="oauth-popup-meta">Uses selected capability matrix (${getSelectedScopes().length} / 12 scopes)</div>
+      </div>
+      <div class="oauth-popup-actions">
+        <button type="button" class="btn btn-primary btn-small popup-approve" data-id="${escapeHtml(req.pending_id)}">&#10004; Approve</button>
+        <button type="button" class="btn btn-danger btn-small popup-deny" data-id="${escapeHtml(req.pending_id)}">&#10008; Disapprove</button>
+      </div>
+    `;
+    popupContainer.appendChild(card);
+  });
+
+  popupContainer.querySelectorAll(".popup-approve").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const pendingId = btn.getAttribute("data-id");
+      btn.disabled = true;
+      btn.textContent = "Approving...";
+      try {
+        const scopes = getSelectedScopes();
+        await apiRequest("POST", `/requests/${pendingId}/approve`, { scopes });
+        loadStatus();
+      } catch (err) {
+        alert(`Approve failed: ${err.message}`);
+        btn.disabled = false;
+      }
+    });
+  });
+
+  popupContainer.querySelectorAll(".popup-deny").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const pendingId = btn.getAttribute("data-id");
+      btn.disabled = true;
+      btn.textContent = "Disapproving...";
+      try {
+        await apiRequest("POST", `/requests/${pendingId}/reject`, {});
+        loadStatus();
+      } catch (err) {
+        alert(`Disapprove failed: ${err.message}`);
+        btn.disabled = false;
       }
     });
   });
@@ -507,7 +602,22 @@ function initEventBindings() {
     });
   }
 
-  // 4. One-Time OAuth Code Generation
+  // 4. Headless One-Time OAuth Code Generation & Drawer Toggle
+  const btnToggleCodeDrawer = document.getElementById("btn-toggle-code-drawer");
+  const codeDrawerContent = document.getElementById("code-drawer-content");
+  if (btnToggleCodeDrawer && codeDrawerContent) {
+    btnToggleCodeDrawer.addEventListener("click", () => {
+      const isHidden = codeDrawerContent.classList.contains("hidden");
+      if (isHidden) {
+        codeDrawerContent.classList.remove("hidden");
+        btnToggleCodeDrawer.textContent = "Hide Code Generator ↑";
+      } else {
+        codeDrawerContent.classList.add("hidden");
+        btnToggleCodeDrawer.textContent = "Show Code Generator ↓";
+      }
+    });
+  }
+
   const btnGenCode = document.getElementById("btn-gen-code");
   const codeDisplay = document.getElementById("oauth-code-display");
   const codeValue = document.getElementById("oauth-code-value");

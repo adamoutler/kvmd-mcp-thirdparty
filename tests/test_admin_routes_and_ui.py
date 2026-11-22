@@ -394,6 +394,8 @@ async def test_visual_playwright_admin_console(
         )
 
         # 4. Generate OAuth Code
+        if await page.is_hidden("#code-drawer-content"):
+            await page.click("#btn-toggle-code-drawer")
         await page.click("#btn-gen-code")
         await page.wait_for_selector("#oauth-code-display:not(.hidden)", timeout=3000)
         await page.screenshot(

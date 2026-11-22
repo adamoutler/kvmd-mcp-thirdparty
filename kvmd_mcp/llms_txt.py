@@ -34,7 +34,7 @@ Provide the URL to this document (`{prefix}/llms.txt`) to your AI assistant or p
 ### 3-Domain Authentication Architecture
 `kvmd-mcp-thirdparty` isolates credentials across three separate security domains so human administrators, interactive AI assistants, and headless automation scripts cannot escalate privileges across boundaries:
 
-1. **Domain 1 - MCP OAuth 2.0 + PKCE (`mcp_oauth`, Recommended)**: Built-in OAuth 2.0 + PKCE (`S256`) Authorization Server (`{prefix}/.well-known/oauth-protected-resource`, `{prefix}/.well-known/oauth-authorization-server`, `{prefix}/oauth/register`, `{prefix}/oauth/authorize`, `{prefix}/oauth/token`, `{prefix}/oauth/revoke`) for interactive MCP clients (OpenAI Codex, Claude Code, Gemini CLI, Cursor). Displays verified `client_name`, `user_code` (`PIKVM-XXXX-XXXX`), callback origin, and requested scopes; the administrator selects the allowed hardware capability checkboxes in `{root_origin}/extras/mcp/admin/` and clicks **Approve** (or enters a one-time approval code at `{prefix}/approve`).
+1. **Domain 1 - MCP OAuth 2.0 + PKCE (`mcp_oauth`, Recommended)**: Built-in OAuth 2.0 + PKCE (`S256`) Authorization Server (`{prefix}/.well-known/oauth-protected-resource`, `{root_origin}/.well-known/oauth-authorization-server/extras/mcp`, `{prefix}/oauth/register`, `{prefix}/oauth/authorize`, `{prefix}/oauth/token`, `{prefix}/oauth/revoke`) for interactive MCP clients (OpenAI Codex, Claude Code, Gemini CLI, Cursor). When a client connects to `{prefix}/mcp`, it opens `{prefix}/oauth/authorize` and creates a pending request (`PIKVM-XXXX-XXXX`) in `{root_origin}/extras/mcp/admin/`. The administrator selects the allowed hardware capability checkboxes and clicks **Approve** (or clicks **Approve & Connect Now** directly on `{prefix}/approve`), and the browser automatically redirects back to the client.
 2. **Domain 2 - Static API Bearer Token (`api_token`, Fallback)**: Static `Authorization: Bearer pikvm_mcp_pat_<token>` credentials created in `{root_origin}/extras/mcp/admin/` under **Static Bearer Token Generator** for headless or CI clients that do not support interactive OAuth.
 3. **Domain 3 - PiKVM Admin Login (`web_login`)**: PiKVM Web UI session / Basic Auth combined with local Unix socket `SO_PEERCRED` verification on `admin.sock`. Required to access `{root_origin}/extras/mcp/admin/`, approve or reject pending OAuth requests, modify the 12 hardware capability scopes, or revoke active sessions.
 
@@ -48,12 +48,13 @@ Provide the URL to this document (`{prefix}/llms.txt`) to your AI assistant or p
 | :--- | :--- | :--- | :--- |
 | `GET {prefix}/llms.txt` | Public read | None | Machine-readable MCP & OAuth architecture reference |
 | `GET/HEAD {prefix}/.well-known/oauth-protected-resource` | Public read | None | RFC 9728 Protected Resource Metadata |
+| `GET/HEAD {root_origin}/.well-known/oauth-authorization-server` | Public read | None | RFC 8414 Authorization Server Metadata (root & subpath) |
 | `GET/HEAD {prefix}/.well-known/oauth-authorization-server` | Public read | None | RFC 8414 Authorization Server Metadata |
 | `GET/HEAD {prefix}/.well-known/openid-configuration` | Public read | None | OpenID Connect Discovery Metadata |
 | `POST {prefix}/oauth/register` | Public write | None | RFC 7591 Dynamic Client Registration |
-| `GET/POST {prefix}/oauth/authorize` | Public interactive | User / Admin approval | OAuth 2.0 + PKCE (`S256`) authorization endpoint |
+| `GET/POST {prefix}/oauth/authorize` | Public interactive | User / Admin click-to-approve | OAuth 2.0 + PKCE (`S256`) authorization endpoint |
 | `GET {prefix}/oauth/authorize/status/{{req_id}}` | Public read | `poll_token` | Live approval status polling for pending OAuth requests |
-| `POST {prefix}/oauth/token` | Public write | PKCE `code_verifier` / `refresh_token` / approval code | OAuth 2.0 token exchange & refresh rotation |
+| `POST {prefix}/oauth/token` | Public write | PKCE `code_verifier` or `refresh_token` | OAuth 2.0 token exchange (`authorization_code` & `refresh_token`) |
 | `POST {prefix}/oauth/revoke` | Public write | Token | RFC 7009 token revocation |
 | `POST/GET/DELETE {prefix}/mcp`, `{prefix}/sse` | Auth required (`401` + RFC 9728 headers) | MCP OAuth (`mcp_oauth`) or API Bearer (`api_token`) | Official Model Context Protocol (Streamable HTTP & SSE) |
 | `{root_origin}/extras/mcp/admin/*` | Admin auth required (`401`/`403`) | PiKVM Web Login (`web_login`) + `X-KVMD-MCP: 1` | Hardware Capability Matrix, OAuth approval, and live revocation |
@@ -75,7 +76,7 @@ export NODE_EXTRA_CA_CERTS=/tmp/pikvm-server.crt
 Connect your MCP client directly to `{prefix}/mcp` (Streamable HTTP JSON-RPC 2.0 + Legacy SSE):
 
 - **Authentication:**
-  - **Interactive MCP OAuth (`mcp_oauth`, Recommended):** Add `{prefix}/mcp` to your MCP client and initiate OAuth login. Your client will auto-discover `{prefix}/.well-known/oauth-protected-resource` and `{prefix}/.well-known/oauth-authorization-server`, register via Dynamic Client Registration (`POST {prefix}/oauth/register`), and open `{prefix}/oauth/authorize`. Tell the human operator to open `{root_origin}/extras/mcp/admin/`, verify the 12 hardware capability checkboxes, and click **Approve** on the pending connection request (or enter an approval code on `{prefix}/approve`).
+  - **Interactive MCP OAuth (`mcp_oauth`, Recommended):** Add `{prefix}/mcp` to your MCP client and run its native OAuth login command (e.g., `codex mcp add pikvm --url {prefix}/mcp` followed by `SSL_CERT_FILE=/tmp/pikvm-server.crt codex mcp login pikvm`). Your client will auto-discover `{prefix}/.well-known/oauth-protected-resource` and `{root_origin}/.well-known/oauth-authorization-server/extras/mcp`, register via Dynamic Client Registration (`POST {prefix}/oauth/register`), and open `{prefix}/oauth/authorize`. Tell the human operator to click **Approve** on the pending connection request in `{root_origin}/extras/mcp/admin/` (or click **Approve & Connect Now** directly on `{prefix}/approve`). Do not manually call `/oauth/device` or custom grant types with `curl`; use your MCP client's built-in OAuth 2.0 + PKCE login flow.
   - **Static Bearer Token (`api_token`, Fallback):** If your MCP client uses static Bearer headers or environment variables, ask the operator to generate a token (`pikvm_mcp_pat_...`) in `{root_origin}/extras/mcp/admin/` and configure `Authorization: Bearer <token>`.
 - **Dynamic Tool Discovery (`tools/list`):**
   Always use the official MCP protocol (`initialize` followed by `tools/list`) on `{prefix}/mcp` to discover the active tool schemas and input parameters permitted by your token's granted scopes. Do not hardcode raw HTTP requests against internal PiKVM sockets.

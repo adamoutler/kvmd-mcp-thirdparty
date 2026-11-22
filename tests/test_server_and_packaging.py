@@ -183,6 +183,9 @@ async def test_negative_security_socket_isolation_and_nginx_rules(
     assert len(matches) > 0, "No location directives found in nginx.ctx-server.conf"
 
     public_locations = [
+        "/.well-known/oauth-authorization-server",
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/openid-configuration",
         "/extras/mcp/.well-known/",
         "/extras/mcp/llms.txt",
         "/extras/mcp/oauth/",
@@ -192,10 +195,10 @@ async def test_negative_security_socket_isolation_and_nginx_rules(
     ]
 
     for loc_path, loc_body in matches:
-        # Rule 1: Every location MUST start with /extras/mcp (zero root / locations on port 443)
-        assert loc_path.startswith(
-            "/extras/mcp"
-        ), f"Location {loc_path} violates Rule 1 (does not start with /extras/mcp)"
+        # Rule 1: Every location MUST start with /extras/mcp or RFC 8414/9728 /.well-known/oauth-*
+        assert loc_path.startswith("/extras/mcp") or loc_path.startswith(
+            "/.well-known/"
+        ), f"Location {loc_path} violates Rule 1 (does not start with /extras/mcp or /.well-known/)"
 
         # Rule 4: Public locations must strip Basic Auth
         if loc_path in public_locations:

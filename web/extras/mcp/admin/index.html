@@ -10,8 +10,8 @@
   <link rel="stylesheet" href="../../../share/css/window.css">
   <link rel="stylesheet" href="../../../share/css/modal.css">
   <link rel="stylesheet" href="../../../share/css/user.css">
-  <link rel="stylesheet" href="./mcp.css?v=3">
-  <script type="module" src="./mcp.js?v=3"></script>
+  <link rel="stylesheet" href="./mcp.css?v=4">
+  <script type="module" src="./mcp.js?v=4"></script>
 </head>
 <body class="mcp-admin-body">
   <main class="admin-container">
@@ -40,15 +40,15 @@
       </div>
     </section>
 
-    <!-- Section 2 - Pending Agent Requests (Dynamic) -->
-    <section id="section-pending" class="admin-card hidden">
+    <!-- Section 2 - Pending Agent Requests (Dash-Style Click-to-Approve) -->
+    <section id="section-pending" class="admin-card highlight-card">
       <div class="card-title-row">
-        <h2 class="card-title">Pending Agent Access Requests</h2>
-        <span class="badge badge-recommended">ACTION REQUIRED</span>
+        <h2 class="card-title">Pending OAuth Connection Requests</h2>
+        <span id="pending-badge" class="badge badge-recommended">DASH OAUTH 2.0 + PKCE</span>
       </div>
-      <p class="card-desc">Agents waiting for interactive administrator permission.</p>
+      <p class="card-desc">When an AI agent connects via OAuth (e.g. <code>codex mcp login pikvm</code>), its connection request appears here and as a live notification popup. Select the allowed hardware capability checkboxes below and click <strong>Approve</strong>.</p>
       <div id="pending-requests-list" class="table-responsive">
-        <!-- Rendered via JS -->
+        <div class="text-muted text-center">No pending OAuth connection requests. Start login from your MCP client to see it appear here in real time.</div>
       </div>
     </section>
 
@@ -201,35 +201,39 @@
       </div>
     </section>
 
-    <!-- Section 4 - Bidirectional OAuth / One-Time Approval Code (Recommended) -->
-    <section id="section-oauth" class="admin-card highlight-card">
+    <!-- Section 4 - Headless One-Time Approval Code (Optional Fallback) -->
+    <section id="section-oauth" class="admin-card">
       <div class="card-title-row">
-        <h2 class="card-title">One-Time OAuth Approval Code</h2>
-        <span class="badge badge-recommended">RECOMMENDED</span>
-      </div>
-      <p class="card-desc">Generate a single-use 12-character authorization code for agent handshake at the approval portal.</p>
-      <div class="form-row">
-        <label for="code-ttl">Session TTL:</label>
-        <select id="code-ttl" class="select-input">
-          <option value="3600">1 hour</option>
-          <option value="28800">8 hours</option>
-          <option value="86400" selected>24 hours (default)</option>
-          <option value="604800">7 days</option>
-        </select>
-        <label for="code-label">Agent Label (optional):</label>
-        <input type="text" id="code-label" class="text-input" placeholder="e.g. Claude Code Desktop" maxlength="64">
-        <button type="button" id="btn-gen-code" class="btn btn-primary">Generate OAuth Code</button>
-      </div>
-
-      <div id="oauth-code-display" class="code-output-card hidden">
         <div>
-          <div class="card-desc">Present this code at the approval portal:</div>
-          <span id="oauth-code-value" class="code-value text-mono"></span>
-          <div id="oauth-code-timer" class="code-timer"></div>
+          <h2 class="card-title">Headless One-Time Approval Code (Optional Fallback)</h2>
+          <p class="card-desc">Only needed for custom headless scripts without OAuth redirect support. Standard MCP clients (Codex, Claude, Gemini) use Pending OAuth Connection Requests above.</p>
         </div>
-        <div class="code-actions">
-          <button type="button" id="btn-copy-code" class="btn btn-secondary">Copy Code</button>
-          <a href="/extras/mcp/approve" id="link-approve-portal" class="btn btn-secondary" target="_blank">Open Approval Portal &rarr;</a>
+        <button type="button" id="btn-toggle-code-drawer" class="btn btn-secondary btn-small">Show Code Generator &darr;</button>
+      </div>
+      <div id="code-drawer-content" class="hidden">
+        <div class="form-row">
+          <label for="code-ttl">Session TTL:</label>
+          <select id="code-ttl" class="select-input">
+            <option value="3600">1 hour</option>
+            <option value="28800">8 hours</option>
+            <option value="86400" selected>24 hours (default)</option>
+            <option value="604800">7 days</option>
+          </select>
+          <label for="code-label">Agent Label (optional):</label>
+          <input type="text" id="code-label" class="text-input" placeholder="e.g. Claude Code Desktop" maxlength="64">
+          <button type="button" id="btn-gen-code" class="btn btn-primary">Generate OAuth Code</button>
+        </div>
+
+        <div id="oauth-code-display" class="code-output-card hidden">
+          <div>
+            <div class="card-desc">Present this code at the approval portal:</div>
+            <span id="oauth-code-value" class="code-value text-mono"></span>
+            <div id="oauth-code-timer" class="code-timer"></div>
+          </div>
+          <div class="code-actions">
+            <button type="button" id="btn-copy-code" class="btn btn-secondary">Copy Code</button>
+            <a href="/extras/mcp/approve" id="link-approve-portal" class="btn btn-secondary" target="_blank">Open Approval Portal &rarr;</a>
+          </div>
         </div>
       </div>
     </section>

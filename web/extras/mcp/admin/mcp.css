@@ -659,6 +659,68 @@ html, body, body.mcp-admin-body {
   padding: 16px 0;
 }
 
+/* Dash-Style Floating OAuth Popup Cards */
+.oauth-popup-container {
+  position: fixed;
+  top: 20px;
+  right: 20px;
+  z-index: 9999;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-width: 360px;
+  width: calc(100vw - 40px);
+}
+
+.oauth-popup-card {
+  background-color: #1e293b;
+  border: 2px solid var(--mcp-accent);
+  border-radius: 8px;
+  padding: 14px 16px;
+  box-shadow: 0 10px 25px rgba(0, 0, 0, 0.6);
+}
+
+.oauth-popup-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 8px;
+  font-size: 0.95em;
+  color: #ffffff;
+}
+
+.oauth-popup-timer {
+  font-size: 0.8em;
+  font-family: monospace;
+  color: #60a5fa;
+  background-color: rgba(59, 130, 246, 0.2);
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+
+.oauth-popup-body {
+  font-size: 0.88em;
+  margin-bottom: 12px;
+}
+
+.oauth-popup-row {
+  margin-bottom: 4px;
+}
+
+.oauth-popup-meta {
+  font-size: 0.82em;
+  color: var(--mcp-muted);
+}
+
+.oauth-popup-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.oauth-popup-actions .btn {
+  flex: 1;
+}
+
 /* Mobile Responsiveness (375x667, 768x1024) */
 @media (max-width: 768px) {
   .admin-container {

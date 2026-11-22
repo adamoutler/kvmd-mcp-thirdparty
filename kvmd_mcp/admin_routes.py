@@ -350,7 +350,7 @@ def register_admin_routes(
         service.audit.publish(
             severity="info",
             category="BEARER_CREATED",
-            message=f"Static bearer token created for '{label}'",
+            message=f"Static bearer token created for {label}",
             client_label=label,
             detail={"scopes": list(valid_scopes), "ttl_sec": ttl_sec},
         )
@@ -404,7 +404,7 @@ def register_admin_routes(
                 category="REQUEST_APPROVED",
                 message=(
                     f"OAuth request {oauth_req.user_code} approved "
-                    f"for '{oauth_req.client_name}'"
+                    f"for {oauth_req.client_name}"
                 ),
                 client_label=oauth_req.client_name,
                 detail={
@@ -463,7 +463,7 @@ def register_admin_routes(
         service.audit.publish(
             severity="info",
             category="REQUEST_APPROVED",
-            message=f"Pending request approved for '{req_record.client_name}'",
+            message=f"Pending request approved for {req_record.client_name}",
             client_label=req_record.client_name,
             detail={"pending_id": pending_id, "scopes": list(valid_scopes)},
         )
@@ -488,7 +488,7 @@ def register_admin_routes(
                 category="REQUEST_REJECTED",
                 message=(
                     f"OAuth request {oauth_req.user_code} rejected "
-                    f"for '{oauth_req.client_name}'"
+                    f"for {oauth_req.client_name}"
                 ),
                 client_label=oauth_req.client_name,
                 detail={"pending_id": pending_id, "user_code": oauth_req.user_code},
@@ -519,7 +519,7 @@ def register_admin_routes(
         service.audit.publish(
             severity="warning",
             category="REQUEST_REJECTED",
-            message=f"Pending request rejected for '{req_record.client_name}'",
+            message=f"Pending request rejected for {req_record.client_name}",
             client_label=req_record.client_name,
             detail={"pending_id": pending_id},
         )

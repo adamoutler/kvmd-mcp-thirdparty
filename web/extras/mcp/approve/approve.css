@@ -341,6 +341,14 @@ html, body, body.approve-body {
     padding: 8px 10px;
 }
 
+.code-fallback-toggle {
+    margin: 12px 0;
+}
+
+.code-fallback-toggle .btn {
+    width: 100%;
+}
+
 .approve-footer {
     text-align: center;
 }
